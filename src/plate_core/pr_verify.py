@@ -373,7 +373,7 @@ def run_unittest_discover(
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
-    """Run the PLATE unit test suite locally (stdlib unittest discover)."""
+    """Run the PLATE unit test suite locally via ``python -m tests`` (#1542 guard)."""
     cmd = [sys.executable, "-m", "tests"]
     env = {"PYTHONPATH": "src"}
     run = runner or run_hidden
