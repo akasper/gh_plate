@@ -9,7 +9,7 @@
 
 ## Discovery — in-flight and shipped (`release-minor`)
 
-Evidence: `gh issue view 1119 --comments`, `gh pr list --state all --search "1119 in:body"` (no hits), sibling Epic/PR search, `src/plate_core/data/template_payload_manifest.yml`, `import_payload.py`, `bootstrap.py`, merged curiosity drafts [#1008](https://github.com/akasper/plate/pull/1555), [#1116](https://github.com/akasper/plate/pull/1562).
+Evidence: `gh issue view 1119 --comments`, `gh pr list --state all --search "1119 in:body"` (sibling drafts [#1564](https://github.com/akasper/plate/pull/1564), [#1566](https://github.com/akasper/plate/pull/1566), [#1567](https://github.com/akasper/plate/pull/1567) only), sibling Epic/PR search, `src/plate_core/data/template_payload_manifest.yml`, `import_payload.py`, `bootstrap.py`, merged curiosity drafts [#1008](https://github.com/akasper/plate/pull/1555), [#1116](https://github.com/akasper/plate/pull/1562).
 
 | Artifact / concern | Shipped today | In flight | Gaps (#1119) |
 |--------------------|---------------|-----------|--------------|
@@ -20,10 +20,10 @@ Evidence: `gh issue view 1119 --comments`, `gh pr list --state all --search "111
 | **Game skills [#1184](https://github.com/akasper/plate/issues/1184)** | Full assessment in issue body (source of truth for game package contents). | — | Godot package: upstream router + engine bundle, pinned attribution ([#1199](https://github.com/akasper/plate/issues/1199) must-haves), headless test CI, export workflow — **not** PLATE-authored engine skills. |
 | **Deploy surfaces [#1165](https://github.com/akasper/plate/issues/1165)** | Stub only. | — | Per-type OpenAPI / llms.txt / none — attach to package **docs**, not base payload. |
 | **Deployment targets [#1113](https://github.com/akasper/plate/issues/1113)** | Stub; ties to #659/#641 scheduled deploy. | — | Store/host checklists referenced by packages; registry location still open. |
-| **Legal [#1118](https://github.com/akasper/plate/issues/1118)** | Stub Epic; sibling comment on #1107. | No refinement draft PR | Package may **link** type-specific legal checklist paths; legal Epic owns content. |
-| **Style [#1120](https://github.com/akasper/plate/issues/1120)** | Stub Epic; [#1325](https://github.com/akasper/plate/pull/1325) merged AI discoverability checklist (marketing-adjacent). | **No** open draft PR for #1120 | Package carries **pointers** to style defaults (#1184 → game art-direction for #1120); style Epic owns skills/checklists. |
+| **Legal [#1118](https://github.com/akasper/plate/issues/1118)** | Stub Epic; [sibling-Epics comment on #1118](https://github.com/akasper/plate/issues/1118#issuecomment-6110024500). | Draft PR [#1566](https://github.com/akasper/plate/pull/1566) | Package may **link** type-specific legal checklist paths; legal Epic owns content. |
+| **Style [#1120](https://github.com/akasper/plate/issues/1120)** | Stub Epic; [#1325](https://github.com/akasper/plate/pull/1325) merged AI discoverability checklist (marketing-adjacent). | Draft PR [#1564](https://github.com/akasper/plate/pull/1564) (refinement drafts, not yet merged) | Package carries **pointers** to style defaults (#1184 → game art-direction for #1120); style Epic owns skills/checklists. |
 | **Skip generic seeds [#1186](https://github.com/akasper/plate/issues/1186)** | Not implemented. | — | Type-specific Epic/Question seeds require skip/replace semantics with bootstrap. |
-| **PRs body-search `1119`** | — | — | **None** (greenfield Epic). |
+| **PRs body-search `1119`** | — | — | **No implementation PR** (greenfield Epic); sibling drafts only. |
 
 **Public surface:** New flags/commands (`--package`, `package list|detect|apply`, MCP) must follow [PR #1544](https://github.com/akasper/plate/pull/1544) handler map, [PR #1536](https://github.com/akasper/plate/pull/1536) inventory, [PR #1538](https://github.com/akasper/plate/pull/1538) CLI/MCP reference, [PR #1541](https://github.com/akasper/plate/pull/1541) stable snapshot — after those land.
 
@@ -97,7 +97,7 @@ plate_core/
 - Unknown id exits non-zero with enumerated `gh plate package list` ids.
 - Successful apply sets `.plate` `product.deployment_package` (and optional `product.module`) without breaking existing v1.3 keys.
 - Bootstrap adopt/greenfield accepts same flag; type-specific seeds replace generic web starter when package defines `seed_profile`.
-- Attribution: health reports missing NOTICE/upstream pin when package declares `third_party_skills` — aligns #1199.
+- Attribution: a check that fails if attribution (NOTICE) is missing, and for upstream pin when package declares `third_party_skills` — aligns #1199.
 
 **Godot mobile game package**
 
