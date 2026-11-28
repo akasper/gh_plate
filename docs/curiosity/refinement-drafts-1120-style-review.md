@@ -16,16 +16,18 @@ Searched `gh pr list --state all --search "1120 in:body"`, sibling Epics [#1107]
 | [#1120](https://github.com/akasper/plate/issues/1120) | OPEN stub | [#1325](https://github.com/akasper/plate/pull/1325) (hooks only) | Epic body | — |
 | [#1107](https://github.com/akasper/plate/issues/1107) | OPEN stub | — | Epic body; lists #1118/#1119/#1120 as lifecycle children | Thesis→maintenance map in issue body |
 | [#1118](https://github.com/akasper/plate/issues/1118) | OPEN stub | — | Epic body | — (no legal skill/checklist yet) |
-| [#1119](https://github.com/akasper/plate/issues/1119) | OPEN stub | — | Epic body + [Andrew comment on modules](https://github.com/akasper/plate/issues/1119#issuecomment-6378040849) | Generic web scaffold; style defaults **not** packaged |
+| [#1119](https://github.com/akasper/plate/issues/1119) | OPEN stub | — | Epic body + [Andrew comment on modules](https://github.com/akasper/plate/issues/1119#issuecomment-6378026381) | Generic web scaffold; style defaults **not** packaged |
 | [#1159](https://github.com/akasper/plate/issues/1159) | OPEN | [#1325](https://github.com/akasper/plate/pull/1325) | Epic + children | **`review-ai-discoverability`** skill + `docs/marketing/ai-discoverability-review-checklist.md`; explicitly modeled on #1118/#1120 |
 | [#1144](https://github.com/akasper/plate/issues/1144) | OPEN stub | — | Issue body (links #1120) | — |
-| [#1191](https://github.com/akasper/plate/issues/1191) | OPEN | — | Issue + [comment](https://github.com/akasper/plate/issues/1191#issuecomment-6543576450) (wanerfu) | Assessment only; proposed Tasks **not filed** |
+| [#1191](https://github.com/akasper/plate/issues/1191) | OPEN | — | Issue + [comment](https://github.com/akasper/plate/issues/1191#issuecomment-6397839349) (wanerfu) | Assessment only; proposed Tasks **not filed** |
 | [#1048](https://github.com/akasper/plate/issues/1048) Pretty PRs | OPEN | [#1465](https://github.com/akasper/plate/pull/1465), [#1400](https://github.com/akasper/plate/pull/1400) | Epic decisions 2026-10-21 | `AGENTS.md` UI screenshot rules (#1050 closed); `docs/design/pr-description-conciseness.md` (#1053); optional **`ui-pr-image`** job (`.github/workflows/plate-ui-pr-image-check.yml`, `src/plate_core/pr_ui_pr_image_check.py`, `.agentic/ui-paths.yml`) |
 | [#1051](https://github.com/akasper/plate/issues/1051) `gh plate evidence` | OPEN | [#1530](https://github.com/akasper/plate/pull/1530) in flight | Issue body | No stable wrapper yet |
 | [#1127](https://github.com/akasper/plate/issues/1127) evidence table | OPEN | — | Issue body | Four-section PR guide only—no per-step evidence **table** |
 | [#1091](https://github.com/akasper/plate/issues/1091) Copilot review | OPEN | — | Epic body | No style-specific Copilot skill extension; [#1092](https://github.com/akasper/plate/issues/1092) checklist is process/PLATE-only |
 | Design skills (partial) | — | — | `baseline_catalog.yml` | **`define-unify-design-theme`**, **`mockup-ui`**, design-role agents—theme alignment, **not** a lifecycle review stage |
 | Release note drift | — | v0.9.0 `release.json` | Historical packaging | Listed `#1120` in a bulk `Closes` block; **issue remains open**—do not treat as implemented |
+
+**Sibling drafts:** [#1565](https://github.com/akasper/plate/pull/1565) (#1119 deployment packages), [#1566](https://github.com/akasper/plate/pull/1566) (#1118 legal review), [#1567](https://github.com/akasper/plate/pull/1567) (#1107 lifecycle umbrella).
 
 **Related (Epic body, not children):** [#1109](https://github.com/akasper/plate/issues/1109) landing validation, [#1111](https://github.com/akasper/plate/issues/1111) marketing payload, [#1086](https://github.com/akasper/plate/issues/1086) STE (agent-facing text ≠ product voice).
 
@@ -171,7 +173,7 @@ Reuse **Tasks** from [#1191](https://github.com/akasper/plate/issues/1191) propo
    **Default:** **`risk:high` + human Task** for launch blockers; otherwise file Feature issues—no CI gate in v1.
 
 5. **Games vs web** — First dogfood target?  
-   **Default:** **Web landing** (ties #1109) before game juice (#1184), unless a Godot adopter is ready.
+   **Default:** **Web landing** (ties #1109) before game juice (#1184), unless a Godot adopter is ready. This web-first *style-review dogfood* default is distinct from the MVP package order in [#1565](https://github.com/akasper/plate/pull/1565), which is Godot first, then web-app; it does not change that order.
 
 6. **Copilot surface** — Extend #1092 skill vs separate `style-review` Copilot skill?  
    **Default:** **Extend #1092** with a “Visual & voice” subsection to limit skill sprawl.
