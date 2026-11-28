@@ -4,7 +4,7 @@
 **Vision anchor:** [#654](https://github.com/akasper/plate/issues/654) / legacy pointer [#627](https://github.com/akasper/plate/issues/627)  
 **Prepared:** 2026-11-28 — planning only; does **not** clear stub labels, edit issues, or add release fragments.
 
-This document is the **umbrella** refinement: it maps lifecycle stages to existing Epics and records **gaps only for cross-stage orchestration**. Per-stage scope lives in child issues and in sibling drafts [PR #1564](https://github.com/akasper/plate/pull/1564) (#1120), [PR #1565](https://github.com/akasper/plate/pull/1565) (#1119); do not contradict them.
+This document is the **umbrella** refinement: it maps lifecycle stages to existing Epics and records **gaps only for cross-stage orchestration**. Per-stage scope lives in child issues and in sibling drafts [PR #1564](https://github.com/akasper/plate/pull/1564) (#1120), [PR #1565](https://github.com/akasper/plate/pull/1565) (#1119), [PR #1566](https://github.com/akasper/plate/pull/1566) (#1118); do not contradict them.
 
 ---
 
@@ -19,14 +19,14 @@ Evidence: `gh issue view 1107 --comments`, `gh pr list --state all --search "110
 | **New-repo CI philosophy** [#1008](https://github.com/akasper/plate/issues/1008) | Merged index [#1555](https://github.com/akasper/plate/pull/1555); plate-lifecycle comments on #1031–#1038 | `setup-ci` / encode-team not implemented | Compose with #1119 packages (#1038 first per #1008 draft) |
 | **Adopt/bootstrap defects** [#1116](https://github.com/akasper/plate/issues/1116) | Merged `refinement-drafts-1116-adopt-bootstrap.md` | #1528 | Type-specific scaffold belongs in #1119, not #1107 |
 | **Scheduled ops + deploy** [#641](https://github.com/akasper/plate/issues/641) / [#659](https://github.com/akasper/plate/issues/659) | Catalog [#717](https://github.com/akasper/plate/pull/717); residual [#821](https://github.com/akasper/plate/pull/821) merged | Dry-run / risk-off handoffs | Store/app targets still via #1113 |
-| **Thesis / landing / marketing / prototype** | — | Stubs #1108–#1112 only | No payload artifacts; **build-first** per #1107 body |
+| **Thesis / landing / marketing / prototype** | — | Stubs #1108–#1112 only | Thesis/landing/prototype: no payload artifacts. Marketing: payload ships [launch checklist](../../src/plate_core/template_payload/docs/marketing/launch-checklist.md), [site brief](../../src/plate_core/template_payload/docs/marketing/marketing-site-brief.md), [experiments](../../src/plate_core/template_payload/docs/marketing/experiments.md), [ai-discoverability](../../src/plate_core/template_payload/docs/marketing/ai-discoverability/). **Build-first** per #1107 body |
 | **Research adopters** [#1110](https://github.com/akasper/plate/issues/1110) | `research.yml` + convention in payload | Skill packaging open | Strong base — gap is adopters skill only |
 | **Deployment targets** [#1113](https://github.com/akasper/plate/issues/1113) | — | Stub | Registry + human Tasks |
 | **Maintenance** [#1114](https://github.com/akasper/plate/issues/1114) | Payload `.agentic/audit.yml`, `platform-monitor.yml`, `cost-tracking.yml` | — | Adopter defaults + scheduled audit wiring |
-| **Legal** [#1118](https://github.com/akasper/plate/issues/1118) | — | **No** refinement draft PR yet (unlike #1119/#1120) | Umbrella tracks dependency; legal Epic owns checklist |
+| **Legal** [#1118](https://github.com/akasper/plate/issues/1118) | — | **PR #1566** draft (like #1119/#1120) | Umbrella tracks dependency; legal Epic owns checklist |
 | **Style** [#1120](https://github.com/akasper/plate/issues/1120) | #1159/#1325 AI-discoverability pattern | **PR #1564** draft | Style Epic owns skills; see open PR |
 | **Per-type packages** [#1119](https://github.com/akasper/plate/issues/1119) | Web-default payload only | **PR #1565** draft; umbrella [#1199](https://github.com/akasper/plate/issues/1199) | Modules wrap lifecycle per Andrew [#1119 comment](https://github.com/akasper/plate/issues/1119#issuecomment-6378026381) |
-| **PRs body-search `1107`** | — | — | **None** (this doc + future Features) |
+| **PRs body-search `1107`** | — | Matches: [#1565](https://github.com/akasper/plate/pull/1565), [#1566](https://github.com/akasper/plate/pull/1566) (siblings); this doc | No dedicated Feature PR yet |
 
 ---
 
@@ -39,10 +39,10 @@ Stages follow #1107 ordering. **Owner** is the issue that implements the stage; 
 | Thesis | [#1108](https://github.com/akasper/plate/issues/1108) | stub | No `docs/thesis.md` template or Q&A pack in payload |
 | Research | [#1110](https://github.com/akasper/plate/issues/1110) (+ shipped templates) | partial / stub | Adopter research **skill**; convention exists |
 | Landing validation | [#1109](https://github.com/akasper/plate/issues/1109) | stub | Skill + Pages template + experiments log |
-| Marketing (adopters) | [#1111](https://github.com/akasper/plate/issues/1111) | partial (plate repo `docs/marketing/` only) | Generalize into payload + skill |
+| Marketing (adopters) | [#1111](https://github.com/akasper/plate/issues/1111) | partial (payload ships marketing docs, see Discovery) | Skill + adopter wiring; docs exist |
 | Prototype | [#1112](https://github.com/akasper/plate/issues/1112) | stub | Lighter ceremony track + graduation checklist |
 | Development | PLATE core (#1008, #633, ceremonies) | **shipped** (incremental) | Ongoing; not #1107 implementation work |
-| Legal review | [#1118](https://github.com/akasper/plate/issues/1118) | stub | Refinement draft + templates (no open PR) |
+| Legal review | [#1118](https://github.com/akasper/plate/issues/1118) | stub | [**#1566**](https://github.com/akasper/plate/pull/1566) gaps doc; templates still open |
 | Style review | [#1120](https://github.com/akasper/plate/issues/1120) | stub | [**#1564**](https://github.com/akasper/plate/pull/1564) gaps doc |
 | Product-type packaging | [#1119](https://github.com/akasper/plate/issues/1119) / [#1199](https://github.com/akasper/plate/issues/1199) | stub | [**#1565**](https://github.com/akasper/plate/pull/1565); overlay not fork |
 | Deployment execution | [#1113](https://github.com/akasper/plate/issues/1113), [#659](https://github.com/akasper/plate/issues/659), [#641](https://github.com/akasper/plate/issues/641) | partial / stub | Per-target checklists; stores human Tasks |
@@ -111,7 +111,7 @@ flowchart TB
 | U1 — Lifecycle map + handoffs doc | AC1–AC3 Documentation PR under #1107 | — |
 | U2 — Lifecycle Q&A pack stub | Question issue + skill outline; delegates per stage | U1 |
 | U3 — `what_next` stage hint design | Design doc only; implementation Feature after #1528 | #1528 |
-| U4 — Legal refinement draft | Docs-only sibling to #1564/#1565 for **#1118** | — |
+| U4 — Legal refinement draft | Docs-only sibling to #1564/#1565 for **#1118** — **drafted in [#1566](https://github.com/akasper/plate/pull/1566)**; remaining work is review/merge | — |
 | U5 — Dogfood traceability | Human Task: run one idea thesis→landing→dev; AC4 evidence | U1, #1108/#1109 minimum |
 
 ---
@@ -123,7 +123,7 @@ flowchart TB
 | Q1 | Is **#1199** the long-term owner of mid-lifecycle stages, with #1107 as the conceptual map only? | **Yes** — #1107 stays umbrella + doc; modules (#1199) implement per-type variance; #1119 is deployment overlay inside modules. |
 | Q2 | Should lifecycle stage appear in **`.plate`** (e.g. `product.lifecycle_stage`) or only in docs/issues? | **Issues + docs first**; `.plate` field after #1113 registry decision. |
 | Q3 | Mandatory order: must landing (#1109) follow thesis (#1108), or allow parallel research (#1110)? | **Thesis before landing**; research may parallel thesis per #1107 “build first” list. |
-| Q4 | Who writes the **#1118** refinement draft next — duplicate #1564 pattern now or after #1565 merges? | **Open #1118 draft PR after #1565 merges** so legal checklists reference package paths from #1565. |
+| Q4 | #1118 draft is open as #1566 — merge it before or after #1565? | **After #1565** so legal checklists reference package paths from #1565; no hard dependency. |
 | Q5 | Close #1107 when all children close, or when AC1–AC4 + dogfood done? | **Keep Epic open until children land**; mark umbrella doc + dogfood (AC4) as first milestone. |
 | Q6 | Relationship to **#654** v1.0: is full lifecycle required for 1.0.0 tag? | **No** — #654 is autonomy/adoption bar; #1107 is adopters' **product** path (per SPEC §Beta, complementary). |
 
