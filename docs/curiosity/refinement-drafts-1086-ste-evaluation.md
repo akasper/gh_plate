@@ -1,7 +1,7 @@
 # Refinement drafts: STE evaluation (Epic #1086)
 
 **Parent Epic:** [#1086](https://github.com/akasper/plate/issues/1086)  
-**Binding Q&A:** [#1087](https://github.com/akasper/plate/issues/1087) (closed) — [answer comment](https://github.com/akasper/plate/issues/1087#issuecomment-6543576450); committed in [PR #1299](https://github.com/akasper/plate/pull/1299) (`docs/research/ste-evaluation-scope-metrics-success-threshold-and-licensing.md` on `release`)  
+**Binding Q&A:** [#1087](https://github.com/akasper/plate/issues/1087) (closed) — [answer comment](https://github.com/akasper/plate/issues/1087#issuecomment-6543576450); recorded by [PR #1299](https://github.com/akasper/plate/pull/1299), but **that merge is lost**: #1299 merged into `release` on 2026-11-02, and `release` was later rewritten without it. The research and answer files exist on none of `release`, `release-minor` or `main`. Until they are restored, the issue comment is the only source of truth  
 **Purpose:** Gaps-only refinement for Tasks #1088–#1090; does **not** clear `status:stub` / `need:refinement`  
 **Status:** Docs-only companion
 
@@ -14,12 +14,12 @@ Searched `gh pr list --state all --search "1086 in:body"`, `"STE"`, `"simplified
 | Issue | State | PRs (body refs) | Source of truth | Already on `release-minor` |
 |------:|:-----:|-----------------|-----------------|----------------------------|
 | [#1086](https://github.com/akasper/plate/issues/1086) | OPEN | #1299 (scope only) | Epic body + STE-lite prompt | Partial: `docs/design/pr-description-conciseness.md` STE-lite tone (#1053) |
-| [#1087](https://github.com/akasper/plate/issues/1087) | CLOSED | [#1299](https://github.com/akasper/plate/pull/1299) merged to `release` | Issue comment + Epic § Evaluation decisions | Answer artifact not yet on `release-minor` tree (commit `3b993f9` on `release`) |
+| [#1087](https://github.com/akasper/plate/issues/1087) | CLOSED | [#1299](https://github.com/akasper/plate/pull/1299) (merge lost) | Issue comment + Epic § Evaluation decisions | **Lost merge:** #1299's files are on no branch (its merge commit is not an ancestor of `release`) |
 | [#1088](https://github.com/akasper/plate/issues/1088) | OPEN | — | Stub body | Gap: no STE baseline harness or checked-in table |
 | [#1089](https://github.com/akasper/plate/issues/1089) | OPEN | — | Stub body | Gap: no side-by-side STE sample tree |
 | [#1090](https://github.com/akasper/plate/issues/1090) | OPEN | — | Stub body | Gap: no A/B report or wiki decision page |
 
-**Related (not Epic children):** [#1126](https://github.com/akasper/plate/issues/1126) locked CASES harness ([refinement](refinement-drafts-1121-harness-alignment.md)); [#1040](https://github.com/akasper/plate/issues/1040) / [#1047](https://github.com/akasper/plate/issues/1047) KG token methodology ([#1010](refinement-drafts-1010-knowledge-graph.md)); [#1122](https://github.com/akasper/plate/issues/1122) slim AGENTS + briefs; [#1141](https://github.com/akasper/plate/issues/1141) STE-lite compliance scoring (Jev); [#1053](https://github.com/akasper/plate/docs/design/pr-description-conciseness.md) PR STE-lite default.
+**Related (not Epic children):** [#1126](https://github.com/akasper/plate/issues/1126) locked CASES harness ([refinement](refinement-drafts-1121-harness-alignment.md)); [#1040](https://github.com/akasper/plate/issues/1040) / [#1047](https://github.com/akasper/plate/issues/1047) KG token methodology ([#1010](refinement-drafts-1010-knowledge-graph.md)); [#1122](https://github.com/akasper/plate/issues/1122) slim AGENTS + briefs; [#1141](https://github.com/akasper/plate/issues/1141) STE-lite compliance scoring (Jev); [#1053](../design/pr-description-conciseness.md) PR STE-lite default.
 
 **ASD-STE100 (credit, no spec text):** ASD-STE100 is a controlled-language standard for technical maintenance documentation: limited vocabulary (one sense per approved word), short sentences, active voice, and one procedural step per sentence. PLATE tests a relaxed **STE-lite** variant (Epic prompt), not full dictionary compliance.
 
@@ -52,7 +52,7 @@ No strict-STE arm. No v1 rewrite of CLI `--help`, issue/PR templates, wiki, or m
 | Surface | Representative slice | Rationale |
 |---------|---------------------|-----------|
 | `AGENTS.md` | **Required Work Loop** table for `Feature` + **Merge and feedback gates** (~two dense sections) | High token load every turn; judgment-heavy rules |
-| Skills | **2–3** entries from `.agentic/skills.yml` that cases invoke (e.g. stub refinement, PR babysit, Q&A follow-through) | Scoped skills match #1087 |
+| Skills | **2–3** entries from `.agentic/skills.yml` that cases invoke (e.g. stub refinement, PR babysit, Q&A follow-through) | Proposed here (#1087 scopes skills but doesn't name them) |
 | MCP | **Stable** tool descriptions for tools used in the case set (from `docs/cli-mcp-reference.md` / registry once [#1544](https://github.com/akasper/plate/pull/1544) lands; interim: descriptions in `src/plate_core/mcp_server.py` or generated reference) | #1087 scope; avoid rewriting full 202-tool inventory |
 
 Record per-file **input token count** (tokenizer: same as host billing or `tiktoken` cl100k_base documented in protocol) and a short “meaning risk” note where STE-lite flattened nuance.
@@ -71,7 +71,7 @@ Record per-file **input token count** (tokenizer: same as host billing or `tikto
 
 **Baseline definition:** Run **baseline arm** on the locked set with current text; commit `baseline-<date>.json` + summary table under `docs/plate/research/ste-eval/` (path chosen in #1088).
 
-**Sample size:** **3 independent runs per case per arm** (24 runs/arm at 8 cases) unless harness cost forces 2 — document variance; adoption test uses **mean input tokens per task** across cases. Confidence: report 95% CI on mean token difference; gate remains Andrew’s **≥15%** mean reduction with **success rate ≥ baseline** (no statistically significant drop; use McNemar or paired sign test on per-case success if n is small).
+**Sample size:** **3 independent runs per case per arm** (24 runs/arm at 8 cases) unless harness cost forces 2 — document variance; adoption test uses **mean input tokens per task** across cases. Confidence: report 95% CI on mean token difference; gate remains Andrew’s **≥15%** mean reduction with **no drop in success rate** (binding: STE-lite success rate ≥ baseline). The #1126 case set, the interim 8 cases and 3 runs per case are **new proposals in this draft**, not #1087 decisions. Whether to read success with a statistical test is an open question (Q8).
 
 **Instrumentation:** Reuse [#1040](https://github.com/akasper/plate/issues/1040) order (synthetic harness first) and `src/plate_core/costs.py` USAGE REPORT fields where hosts emit them; do **not** reuse the seven KG queries as STE cases. Share runner skeleton with #1126 `#1040` hook points from [harness refinement](refinement-drafts-1121-harness-alignment.md).
 
@@ -128,7 +128,7 @@ flowchart LR
 | ASD-STE100 terms-of-use review | Before dictionary/linter/spec excerpts in repo |
 | #1544 MCP map (soft) | Stable description source for MCP slice; can start from reference doc |
 
-**Do not contradict:** PR STE-lite guidance ([#1053](https://github.com/akasper/plate/docs/design/pr-description-conciseness.md)); #1122 policy (hooks/CI for mechanical rules, not AGENTS prose bloat).
+**Do not contradict:** PR STE-lite guidance ([#1053](../design/pr-description-conciseness.md)); #1122 policy (hooks/CI for mechanical rules, not AGENTS prose bloat).
 
 ---
 
@@ -170,6 +170,9 @@ Recommended defaults apply if you do not override.
 
 7. **Prompt-only STE-lite arm** — Epic mentions measuring AGENTS prompt without rewritten docs.  
    **Default:** **Defer** — #1087 locked arms to baseline vs STE-lite with rewrites; open Research stub if results are borderline.
+
+8. **Statistical reading of the success gate**: should “no drop in success rate” be read literally (STE-lite ≥ baseline) or with a paired test (McNemar or a sign test) given small n?  
+   **Default:** literal ≥ baseline stays binding; report a paired test as information only.
 
 ---
 
