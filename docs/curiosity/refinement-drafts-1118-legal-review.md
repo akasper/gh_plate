@@ -12,11 +12,11 @@
 
 ## Discovery (2026-11-28)
 
-Searched `gh pr list --state all --search "1118 in:body"` → [#1565](https://github.com/akasper/plate/pull/1565), [#1564](https://github.com/akasper/plate/pull/1564) (sibling drafts only); sibling Epics [#1107](https://github.com/akasper/plate/issues/1107) / [#1119](https://github.com/akasper/plate/issues/1119) / [#1120](https://github.com/akasper/plate/issues/1120); [#1159](https://github.com/akasper/plate/issues/1159) shipped path; `release-minor` tree. **No numbered child issues filed under #1118 yet** (checklist items in Epic body only).
+Searched `gh pr list --state all --search "1118 in:body"` → [#1565](https://github.com/akasper/plate/pull/1565), [#1564](https://github.com/akasper/plate/pull/1564), [#1567](https://github.com/akasper/plate/pull/1567) (sibling drafts only); sibling Epics [#1107](https://github.com/akasper/plate/issues/1107) / [#1119](https://github.com/akasper/plate/issues/1119) / [#1120](https://github.com/akasper/plate/issues/1120); [#1159](https://github.com/akasper/plate/issues/1159) shipped path; `release-minor` tree. **No numbered child issues filed under #1118 yet** (checklist items in Epic body only).
 
 | Issue / artifact | State | PRs / refs | Source of truth | On `release-minor` |
 | --- | :---: | --- | --- | --- |
-| [#1118](https://github.com/akasper/plate/issues/1118) | OPEN stub | — | Epic body + sibling comment on #1107 | No legal skill/checklist |
+| [#1118](https://github.com/akasper/plate/issues/1118) | OPEN stub | — | Epic body + [sibling-Epics comment on #1118](https://github.com/akasper/plate/issues/1118#issuecomment-6110024500) | No legal skill/checklist |
 | [#1107](https://github.com/akasper/plate/issues/1107) | OPEN stub | — | Epic body | Lists #1118/#1119/#1120 as lifecycle children |
 | [#1119](https://github.com/akasper/plate/issues/1119) | OPEN stub | [#1565](https://github.com/akasper/plate/pull/1565) | Epic + module comment | Packages **link** legal checklist paths; #1118 owns content |
 | [#1120](https://github.com/akasper/plate/issues/1120) | OPEN stub | [#1564](https://github.com/akasper/plate/pull/1564) | Epic body | Escalates legal/a11y to #1118 |
@@ -24,7 +24,7 @@ Searched `gh pr list --state all --search "1118 in:body"` → [#1565](https://gi
 | [#1159](https://github.com/akasper/plate/issues/1159) | OPEN | [#1325](https://github.com/akasper/plate/pull/1325) | Epic + children | **`review-ai-discoverability`** + checklist; defers legal copy to #1118 |
 | [#1183](https://github.com/akasper/plate/issues/1183) | OPEN | — | Issue body | Production-readiness map; many legal rows → #1118 / human |
 | [#1184](https://github.com/akasper/plate/issues/1184) | OPEN | — | Assessment | Game package; COPPA/age ratings tie to mobile checklist |
-| [#1092](https://github.com/akasper/plate/issues/1092) | OPEN | — | Epic | Process review skill—not adopter legal policies |
+| [#1091](https://github.com/akasper/plate/issues/1091) / [#1092](https://github.com/akasper/plate/issues/1092) | Epic open / Feature closed | — | Epic #1091; #1092 is a closed Feature | Process review skill—not adopter legal policies |
 | [#390](https://github.com/akasper/plate/issues/390) | OPEN | — | Epic (PLATE LICENSE) | **Out of scope** for #1118 |
 
 ---
@@ -76,7 +76,7 @@ Every skill/checklist header and output includes: **“Preparation only—not le
 
 ## Checklist outline by deployment type
 
-Work **universal** rows first, then enable the package overlay (mirror #1119 MVP order: **web-app**, then **godot-mobile-game**).
+Work **universal** rows first, then enable the package overlay. Legal-stage proposal: **web-app** rows first, then **godot-mobile-game** (this is not the #1119/[#1565](https://github.com/akasper/plate/pull/1565) package MVP order, which is Godot first).
 
 ### Universal (all adopters)
 
