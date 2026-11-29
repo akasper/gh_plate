@@ -401,6 +401,7 @@ jobs:
           github.event_name == 'pull_request_review_comment'
         env:
           GH_TOKEN: ${{ github.token }}
+          PLATE_GATES_RUNTIME_UNAVAILABLE: ${{ vars.PLATE_GATES_RUNTIME_UNAVAILABLE }}
         run: |
           # pr-gates failure marker: main-source
           set -euo pipefail
@@ -420,8 +421,13 @@ jobs:
             python3 -m pip install --quiet --disable-pip-version-check "plate-core==0.12.0" || true
             if python3 -c "import plate_core.pr_main_source_gate" 2>/dev/null; then
               run_main_source_gate
-            else
-              echo "::warning title=Main source (warn-only)::plate-core runtime unavailable; skipping main-source gate until plate-core is installed."
+                        else
+              if [ "${PLATE_GATES_RUNTIME_UNAVAILABLE:-}" = "warn" ]; then
+                echo "::warning title=Main source (warn-only)::plate-core runtime unavailable; gate downgraded by PLATE_GATES_RUNTIME_UNAVAILABLE=warn."
+              else
+                echo "::error title=Main source::plate-core runtime unavailable; install plate-core or set PLATE_GATES_RUNTIME_UNAVAILABLE=warn to downgrade."
+                exit 1
+              fi
             fi
           fi
 
@@ -433,6 +439,7 @@ jobs:
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
+          PLATE_GATES_RUNTIME_UNAVAILABLE: ${{ vars.PLATE_GATES_RUNTIME_UNAVAILABLE }}
         run: |
           # pr-gates failure marker: release-window
           set -euo pipefail
@@ -451,8 +458,13 @@ jobs:
             python3 -m pip install --quiet --disable-pip-version-check "plate-core==0.12.0" || true
             if python3 -c "import plate_core.pr_release_window_gate" 2>/dev/null; then
               run_release_window_gate
-            else
-              echo "::warning title=Release window (warn-only)::plate-core runtime unavailable; skipping release-window gate until plate-core is installed."
+                        else
+              if [ "${PLATE_GATES_RUNTIME_UNAVAILABLE:-}" = "warn" ]; then
+                echo "::warning title=Release window (warn-only)::plate-core runtime unavailable; gate downgraded by PLATE_GATES_RUNTIME_UNAVAILABLE=warn."
+              else
+                echo "::error title=Release window::plate-core runtime unavailable; install plate-core or set PLATE_GATES_RUNTIME_UNAVAILABLE=warn to downgrade."
+                exit 1
+              fi
             fi
           fi
 
@@ -463,6 +475,7 @@ jobs:
           github.event_name == 'pull_request_review_comment'
         env:
           GH_TOKEN: ${{ github.token }}
+          PLATE_GATES_RUNTIME_UNAVAILABLE: ${{ vars.PLATE_GATES_RUNTIME_UNAVAILABLE }}
         run: |
           # pr-gates failure marker: Reviewer model must differ from author model
           set -euo pipefail
@@ -480,8 +493,13 @@ jobs:
             python3 -m pip install --quiet --disable-pip-version-check "plate-core==0.12.0" || true
             if python3 -c "import plate_core.pr_reviewer_model_gate" 2>/dev/null; then
               run_reviewer_model_gate
-            else
-              echo "::warning title=Reviewer model (warn-only)::plate-core runtime unavailable; skipping reviewer model gate until plate-core is installed."
+                        else
+              if [ "${PLATE_GATES_RUNTIME_UNAVAILABLE:-}" = "warn" ]; then
+                echo "::warning title=Reviewer model (warn-only)::plate-core runtime unavailable; gate downgraded by PLATE_GATES_RUNTIME_UNAVAILABLE=warn."
+              else
+                echo "::error title=Reviewer model::plate-core runtime unavailable; install plate-core or set PLATE_GATES_RUNTIME_UNAVAILABLE=warn to downgrade."
+                exit 1
+              fi
             fi
           fi
 
@@ -801,6 +819,7 @@ jobs:
             if python3 -c "import plate_core.gh_actions_mark_implemented" 2>/dev/null; then
               run_mark_implemented
             else
+              # Post-merge side effect, not a merge gate — stay warn-only when runtime is missing.
               echo "::warning title=Integration merge (warn-only)::plate-core runtime unavailable; skipping mark-implemented until plate-core is installed."
             fi
           fi
