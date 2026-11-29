@@ -1,7 +1,7 @@
 # Refinement drafts: STE evaluation (Epic #1086)
 
 **Parent Epic:** [#1086](https://github.com/akasper/plate/issues/1086)  
-**Binding Q&A:** [#1087](https://github.com/akasper/plate/issues/1087) (closed) — [answer comment](https://github.com/akasper/plate/issues/1087#issuecomment-6543576450); recorded by [PR #1299](https://github.com/akasper/plate/pull/1299), but **that merge is lost**: #1299 merged into `release` on 2026-11-02, and `release` was later rewritten without it. The research and answer files exist on none of `release`, `release-minor` or `main`. Until they are restored, the issue comment is the only source of truth  
+**Binding Q&A:** [#1087](https://github.com/akasper/plate/issues/1087) (closed) — [answer comment](https://github.com/akasper/plate/issues/1087#issuecomment-6543576450); recorded by [PR #1299](https://github.com/akasper/plate/pull/1299), which was lost 2026-11-02 when `release` was rewritten and restored by [PR #1569](https://github.com/akasper/plate/pull/1569). The research and answer files are on `release-minor` again.  
 **Purpose:** Gaps-only refinement for Tasks #1088–#1090; does **not** clear `status:stub` / `need:refinement`  
 **Status:** Docs-only companion
 
@@ -14,7 +14,7 @@ Searched `gh pr list --state all --search "1086 in:body"`, `"STE"`, `"simplified
 | Issue | State | PRs (body refs) | Source of truth | Already on `release-minor` |
 |------:|:-----:|-----------------|-----------------|----------------------------|
 | [#1086](https://github.com/akasper/plate/issues/1086) | OPEN | #1299 (scope only) | Epic body + STE-lite prompt | Partial: `docs/design/pr-description-conciseness.md` STE-lite tone (#1053) |
-| [#1087](https://github.com/akasper/plate/issues/1087) | CLOSED | [#1299](https://github.com/akasper/plate/pull/1299) (merge lost) | Issue comment + Epic § Evaluation decisions | **Lost merge:** #1299's files are on no branch (its merge commit is not an ancestor of `release`) |
+| [#1087](https://github.com/akasper/plate/issues/1087) | CLOSED | [#1299](https://github.com/akasper/plate/pull/1299) (lost 2026-11-02, restored by [#1569](https://github.com/akasper/plate/pull/1569)) | Issue comment + Epic § Evaluation decisions + restored answer/research files | Restored; no gap |
 | [#1088](https://github.com/akasper/plate/issues/1088) | OPEN | — | Stub body | Gap: no STE baseline harness or checked-in table |
 | [#1089](https://github.com/akasper/plate/issues/1089) | OPEN | — | Stub body | Gap: no side-by-side STE sample tree |
 | [#1090](https://github.com/akasper/plate/issues/1090) | OPEN | — | Stub body | Gap: no A/B report or wiki decision page |
