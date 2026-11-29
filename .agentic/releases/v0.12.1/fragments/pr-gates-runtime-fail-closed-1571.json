@@ -1,0 +1,18 @@
+{
+  "slug": "pr-gates-runtime-fail-closed-1571",
+  "change_type": "fix",
+  "surface": "template payload plate-pr-gates.yml (main-source, release-window, reviewer-model)",
+  "summary": "Template pr-gates enforcing steps fail closed when plate-core cannot be installed; optional PLATE_GATES_RUNTIME_UNAVAILABLE=warn downgrades to a logged warning.",
+  "migration_impact": "Consumer repos that customized the pip-install fallback on main-source, release-window, or reviewer-model steps should regenerate plate-pr-gates from plate-core or merge the fail-closed else branch. Set repository variable PLATE_GATES_RUNTIME_UNAVAILABLE=warn only if you intentionally accept a green pr-gates check when PyPI or the pin is unavailable.",
+  "migration_guidance": [
+    "1. Run `python scripts/build_plate_pr_gates_workflow.py` after upgrading plate-core, or `gh plate import-payload` to refresh `.github/workflows/plate-pr-gates.yml`.",
+    "2. If you copied the old warn-only else branch into a fork, replace it with the fail-closed block or set `PLATE_GATES_RUNTIME_UNAVAILABLE=warn` at repo or workflow scope.",
+    "3. mark-implemented remains warn-only; no action required for that step unless you customized it separately."
+  ],
+  "agent_notes": "Do not rely on a missing plate-core install to skip main-source, release-window, or reviewer-model enforcement. Prefer pinning plate-core in the workflow or vendoring src/plate_core.",
+  "breaking": false,
+  "links": ["#1571"],
+  "verification": [
+    "tests/test_plate_pr_gates_workflow.py::PlatePrGatesRuntimeUnavailableTests"
+  ]
+}

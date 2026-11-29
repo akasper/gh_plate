@@ -26,11 +26,34 @@ jobs:
     runs-on: ${{ (github.event.repository.private != true || (github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || ((startsWith((vars.CI_RUNS_ON || vars.PLATE_RUNS_ON), '[') || startsWith((vars.CI_RUNS_ON || vars.PLATE_RUNS_ON), '"')) && (fromJSON((vars.CI_RUNS_ON || vars.PLATE_RUNS_ON)) || 'ubuntu-latest')) || (vars.CI_RUNS_ON || vars.PLATE_RUNS_ON) || 'ubuntu-latest' }}
     outputs:
       release_tag: ${{ steps.release-version.outputs.release_tag }}
+      tag_pushed: ${{ steps.tag-push.outputs.tag_pushed }}
+      verify_publishers: ${{ steps.tag-push.outputs.verify_publishers }}
+    env:
+      PLATE_FF_APP_ID: ${{ secrets.PLATE_APP_ID }}
+      PLATE_FF_APP_PRIVATE_KEY: ${{ secrets.PLATE_APP_PRIVATE_KEY }}
     steps:
+      - name: Require lifecycle App token for tag push on official repo
+        if: ${{ github.repository == 'akasper/plate' && (env.PLATE_FF_APP_ID == '' || env.PLATE_FF_APP_PRIVATE_KEY == '') }}
+        run: |
+          echo '::error::Release tag push requires PLATE_APP_ID and PLATE_APP_PRIVATE_KEY so tag-triggered publishers run without manual dispatch.'
+          exit 1
+
+      - uses: actions/create-github-app-token@v1
+        id: plate-app-token
+        if: ${{ env.PLATE_FF_APP_ID != '' && env.PLATE_FF_APP_PRIVATE_KEY != '' }}
+        with:
+          app-id: ${{ secrets.PLATE_APP_ID }}
+          private-key: ${{ secrets.PLATE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            ${{ github.event.repository.name }}
+          permission-contents: write
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.merge_commit_sha }}
+          token: ${{ steps.plate-app-token.outputs.token || github.token }}
 
       - name: Warn when Release PR merge may break release-branch fast-forward (#1455)
         continue-on-error: true
@@ -97,9 +120,11 @@ jobs:
           echo "release_tag=${release_tag}" >> "${GITHUB_OUTPUT}"
 
       - name: Create or verify release tag
+        id: tag-push
         env:
           MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
           RELEASE_TAG: ${{ steps.release-version.outputs.release_tag }}
+          PLATE_APP_TOKEN: ${{ steps.plate-app-token.outputs.token }}
         run: |
           set -euo pipefail
           existing_sha="$(
@@ -116,11 +141,15 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git tag "${RELEASE_TAG}" "${MERGE_SHA}"
             git push origin "refs/tags/${RELEASE_TAG}"
+            echo "tag_pushed=true" >> "${GITHUB_OUTPUT}"
+            echo "verify_publishers=true" >> "${GITHUB_OUTPUT}"
             echo "Created ${RELEASE_TAG} at ${MERGE_SHA}."
             exit 0
           fi
 
           if [ "${existing_sha}" = "${MERGE_SHA}" ]; then
+            echo "tag_pushed=false" >> "${GITHUB_OUTPUT}"
+            echo "verify_publishers=true" >> "${GITHUB_OUTPUT}"
             echo "${RELEASE_TAG} already exists on ${MERGE_SHA}; nothing to do."
             exit 0
           fi
@@ -173,6 +202,41 @@ jobs:
       # Added in #593; idempotent via the helper; graceful on 404/exists/rate/etc.
       # (The explicit `gh plate release finalize` path remains available for repair/manual runs.)
 
+  verify-release-publishers:
+    needs: tag-release-merge
+    if: |
+      github.repository == 'akasper/plate' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'main' &&
+      needs.tag-release-merge.outputs.verify_publishers == 'true' &&
+      (
+        contains(github.event.pull_request.labels.*.name, 'Release') ||
+        github.event.pull_request.head.ref == 'release' ||
+        startsWith(github.event.pull_request.head.ref, 'release-v')
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+
+      - name: Wait for plate-core PyPI and gh-plate publishers
+        env:
+          RELEASE_TAG: ${{ needs.tag-release-merge.outputs.release_tag }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="${GITHUB_WORKSPACE}/src"
+          python -m plate_core.release_publish_gate \
+            --repo "${GITHUB_REPOSITORY}" \
+            --release-tag "${RELEASE_TAG}" \
+            --head-sha "${MERGE_SHA}"
+
   fast-forward-release-branches:
     needs: tag-release-merge
     if: |
@@ -214,6 +278,24 @@ jobs:
           fetch-depth: 0
           token: ${{ steps.plate-app-token.outputs.token || github.token }}
 
+      - name: Install pinned plate-core for fast-forward
+        id: plate-core-ff
+        if: ${{ env.PLATE_FF_APP_ID != '' && env.PLATE_FF_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ -d "${GITHUB_WORKSPACE}/src/plate_core" ]; then
+            echo "ff_python=python3" >> "${GITHUB_OUTPUT}"
+            echo "use_monorepo_src=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          VENV="${RUNNER_TEMP}/plate-core-ff-venv"
+          python3 -m venv "${VENV}"
+          FF_PY="${VENV}/bin/python"
+          "${FF_PY}" -m pip install --quiet --disable-pip-version-check "plate-core==0.12.0"
+          "${FF_PY}" -c "from plate_core.release import fast_forward_release_branches, format_fast_forward_failure_comment, post_release_fast_forward_comment"
+          echo "ff_python=${FF_PY}" >> "${GITHUB_OUTPUT}"
+          echo "use_monorepo_src=false" >> "${GITHUB_OUTPUT}"
+
       - name: Fast-forward release branches to tag (no force push)
         if: ${{ env.PLATE_FF_APP_ID != '' && env.PLATE_FF_APP_PRIVATE_KEY != '' }}
         env:
@@ -221,8 +303,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          export PYTHONPATH="$GITHUB_WORKSPACE/src"
-          python - <<'PY'
+          FF_PY="${{ steps.plate-core-ff.outputs.ff_python }}"
+          if [ "${{ steps.plate-core-ff.outputs.use_monorepo_src }}" = "true" ]; then
+            export PYTHONPATH="${GITHUB_WORKSPACE}/src"
+          fi
+          "${FF_PY}" - <<'PY'
           import json
           import os
           import sys
