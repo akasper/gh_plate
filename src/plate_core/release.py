@@ -1870,7 +1870,8 @@ def _is_release_bump_path(path: str) -> bool:
     return any(pattern.search(norm) for pattern in _RELEASE_BUMP_PATH_PATTERNS)
 
 
-def _diff_name_only_between_refs(left: str, right: str, *, cwd: str) -> list[str]:
+def _diff_name_only_between_refs(left: str, right: str, *, cwd: str) -> list[str] | None:
+    """Changed paths between two refs, or ``None`` when git cannot diff them (e.g. missing refs)."""
     proc = run_hidden(
         ["git", "diff", "--name-only", left, right],
         cwd=cwd,
@@ -1879,12 +1880,15 @@ def _diff_name_only_between_refs(left: str, right: str, *, cwd: str) -> list[str
         check=False,
     )
     if proc.returncode != 0:
-        return []
+        return None
     return [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
 
 
 def _diff_is_release_bump_only(left: str, right: str, *, cwd: str) -> bool:
     names = _diff_name_only_between_refs(left, right, cwd=cwd)
+    if names is None:
+        # Fail closed: an unresolvable diff is never evidence of a bump-only squash.
+        return False
     if not names:
         return True
     return all(_is_release_bump_path(name) for name in names)
@@ -2134,9 +2138,16 @@ def fast_forward_release_branches(
 
             ancestor_check = _is_git_ancestor_for_plan if plan_only else _is_git_ancestor
             if not ancestor_check(branch_tip, tag_commit, cwd=cwd):
-                squash_suspected = suspect_squash_merged_release(
-                    branch_tip, tag_commit, cwd=cwd
-                )
+                # Preview mode does not fetch into the user checkout, so the release
+                # commits may be missing locally; squash detection there is unreliable
+                # and must never recommend a destructive hard reset.
+                squash_suspected: bool | None
+                if plan_only:
+                    squash_suspected = None
+                else:
+                    squash_suspected = suspect_squash_merged_release(
+                        branch_tip, tag_commit, cwd=cwd
+                    )
                 blocked = {
                     "branch": branch,
                     "branch_tip": branch_tip,
@@ -2144,6 +2155,8 @@ def fast_forward_release_branches(
                     "unshipped_commits": [] if plan_only else _unshipped_commit_summaries(tag_commit, branch, cwd=cwd),
                     "squash_merged_suspected": squash_suspected,
                 }
+                if plan_only:
+                    blocked["squash_merged_status"] = "unknown_in_preview"
                 if squash_suspected:
                     recovery = format_release_finalize_recovery_command(ver)
                     blocked["recovery_command"] = recovery

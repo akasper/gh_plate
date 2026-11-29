@@ -306,7 +306,7 @@ upstream b v1
             self.assertIsNotNone(reseeded)
             self.assertEqual(reseeded, base_after_first)
 
-    def test_namespaced_docs_records_marker_base_at_installed_path(self):
+    def test_namespaced_docs_import_skips_guides_and_records_no_marker_base(self):
         rel = "docs/agents/upstream-template-sync.md"
         namespaced = namespace_docs_path(rel)
         with tempfile.TemporaryDirectory() as tmp:

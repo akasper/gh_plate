@@ -1465,6 +1465,73 @@ class FinalizeAutomationTests(unittest.TestCase):
 
     @patch("plate_core.release._release_git_root")
     @patch("plate_core.release.run_hidden")
+    def test_fast_forward_preview_squash_suspect_missing_ref_no_hard_reset(self, mock_run, mock_root):
+        """Preview must not recommend --force-hard-reset when local refs are missing (#1575 review)."""
+        mock_root.return_value = Path("/tmp/repo")
+        tag_commit = "c" * 40
+        branch_tip = "d" * 40
+        fetch_calls: list[list[str]] = []
+
+        def fail():
+            return type("P", (), {"stdout": "", "returncode": 128})()
+
+        def fake_run(argv, **kwargs):
+            if argv[:2] == ["git", "fetch"]:
+                if kwargs.get("cwd") in ("/tmp/repo", str(Path("/tmp/repo"))):
+                    fetch_calls.append(list(argv))
+                return fail()
+            if argv[:3] == ["git", "ls-remote", "--tags"]:
+                return type("P", (), {"stdout": f"{tag_commit} refs/tags/v0.10.0", "returncode": 0})()
+            if argv[:3] == ["git", "ls-remote", "--heads"]:
+                if argv[4].removeprefix("refs/heads/") == "release-minor":
+                    return type("P", (), {"stdout": f"{branch_tip} refs/heads/release-minor", "returncode": 0})()
+                return type("P", (), {"stdout": "", "returncode": 0})()
+            if argv[:3] == ["git", "merge-base", "--is-ancestor"]:
+                return type("P", (), {"stdout": "", "returncode": 1})()
+            if argv[:3] == ["git", "remote", "get-url"]:
+                return type("P", (), {"stdout": "https://github.com/o/r.git", "returncode": 0})()
+            if argv[:2] == ["git", "init"] or argv[:3] == ["git", "remote", "add"]:
+                return type("P", (), {"stdout": "", "returncode": 0})()
+            # Release commits are missing locally: every other git lookup fails.
+            if argv[:1] == ["git"]:
+                return fail()
+            raise AssertionError(argv)
+
+        mock_run.side_effect = fake_run
+        info = fast_forward_release_branches(
+            "v0.10.0",
+            dry_run=True,
+            apply=False,
+            branches=("release-minor",),
+        )
+        self.assertFalse(info.get("ok"))
+        self.assertEqual(fetch_calls, [])
+        self.assertNotEqual(info.get("squash_merged_suspected"), True)
+        self.assertNotIn("recovery_command", info)
+        self.assertNotIn("recovery_command", info["blocked"])
+        self.assertEqual(info["blocked"].get("squash_merged_status"), "unknown_in_preview")
+        comment = format_fast_forward_failure_comment(info)
+        self.assertNotIn("--force-hard-reset", comment)
+
+    @patch("plate_core.release.run_hidden")
+    def test_diff_bump_only_fails_closed_on_git_error(self, mock_run):
+        mock_run.return_value = type("P", (), {"stdout": "", "returncode": 128})()
+        self.assertFalse(_diff_is_release_bump_only("a" * 40, "b" * 40, cwd="/tmp/repo"))
+
+    @patch("plate_core.release.run_hidden")
+    def test_suspect_squash_false_when_refs_missing(self, mock_run):
+        """Apply path: unresolvable refs must not look like a bump-only squash."""
+
+        def fake_run(argv, **kwargs):
+            if argv[:3] == ["git", "merge-base", "--is-ancestor"]:
+                return type("P", (), {"stdout": "", "returncode": 1})()
+            return type("P", (), {"stdout": "", "returncode": 128})()
+
+        mock_run.side_effect = fake_run
+        self.assertFalse(suspect_squash_merged_release("d" * 40, "c" * 40, cwd="/tmp/repo"))
+
+    @patch("plate_core.release._release_git_root")
+    @patch("plate_core.release.run_hidden")
     def test_fast_forward_squash_detected_includes_recovery(self, mock_run, mock_root):
         """#1455 v0.10.0 shape: release-minor stayed on 0.9.0 trees while tag carried 0.10.0 bump files."""
         mock_root.return_value = Path("/tmp/repo")
