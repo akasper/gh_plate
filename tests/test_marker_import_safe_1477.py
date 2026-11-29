@@ -287,7 +287,9 @@ upstream b v1
 
     def test_identical_reimport_seeds_marker_base_via_skip_path(self):
         """Second apply must re-seed base via skip path, not recreate."""
-        rel = "docs/agents/upstream-template-sync.md"
+        # PLATE guides under docs/ are no longer copied on import (#1511/#1514), so
+        # exercise the skip-path re-seed on a root marker file that is still installed.
+        rel = "AGENTS.md"
         base_path = Path(".agentic/marker-merge/bases") / rel
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -312,8 +314,11 @@ upstream b v1
             (root / "docs").mkdir()
             (root / "docs" / "product.md").write_text("# product\n", encoding="utf-8")
             import_payload(root, strategy="safe", apply=True, namespace_docs=True)
-            self.assertTrue((root / namespaced).is_file())
-            self.assertIsNotNone(load_persisted_marker_base(root, namespaced))
+            # #1511/#1514: PLATE guides are remote and not installed, so no marker
+            # base may be recorded for either the namespaced or the original path.
+            self.assertFalse((root / namespaced).is_file())
+            self.assertFalse((root / rel).is_file())
+            self.assertIsNone(load_persisted_marker_base(root, namespaced))
             self.assertIsNone(load_persisted_marker_base(root, rel))
 
 

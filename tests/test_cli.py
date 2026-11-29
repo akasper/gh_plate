@@ -578,8 +578,11 @@ class CliTests(unittest.TestCase):
         mock_validate,
     ):
         """#1455: squash-detected fast-forward failure prints exact admin recovery command."""
-        mock_validate.return_value = type("R", (), {"errors": []})()
-        mock_load_release.return_value = {}
+        repo_root = str(Path(__file__).resolve().parents[1])
+        mock_validate.return_value = type(
+            "R", (), {"errors": [], "release_version": "0.10.0", "repo_root": repo_root}
+        )()
+        mock_load_release.return_value = {"version": "0.10.0"}
         mock_create.return_value = {"tag": "v0.10.0", "exists": True}
         mock_ff.return_value = {
             "ok": False,
