@@ -62,6 +62,10 @@ After importing `plate-pr-gates.yml` and removing the legacy gate workflows, upd
 
 On a typical PR synchronize event, GitHub previously scheduled **six** billable gate jobs (`check-pr-title`, `check-issue-links`, `feature-change-files`, `feedback-resolution`, `audit`, and `validate-release-pr` when applicable), each incurring at least one billed minute. The merged workflow schedules **one** `pr-gates` job that runs the same gates sequentially (~one billed minute per workflow run, plus the separate `test` / `labels` workflows).
 
+### plate-core runtime on template consumers (#1571)
+
+In the **template payload** `plate-pr-gates.yml`, the main-source, release-window, and reviewer-model steps try `src/plate_core`, an existing install, then `pip install plate-core==<pin>`. If the runtime is still missing, those **enforcing** steps **fail the job** (`::error` + non-zero exit). Set repository variable **`PLATE_GATES_RUNTIME_UNAVAILABLE=warn`** only when you explicitly accept a warning and a green check instead of enforcement (the step logs that it was downgraded). The post-merge **mark-implemented** job remains warn-only because it is a side effect, not a merge gate.
+
 ## Related PLATE artifacts
 
 - Migration fragment: `.agentic/releases/unreleased/actions-cost-controls.json`

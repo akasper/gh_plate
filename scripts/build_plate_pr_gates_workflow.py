@@ -48,6 +48,19 @@ def _yaml_script(script: str) -> str:
     return f"          script: |\n{indented}"
 
 
+def _enforcing_gate_runtime_else(*, gh_title: str) -> str:
+    """Bash else-branch when plate-core cannot be imported (enforcing pr-gates steps)."""
+    return (
+        "            else\n"
+        '              if [ "${PLATE_GATES_RUNTIME_UNAVAILABLE:-}" = "warn" ]; then\n'
+        f'                echo "::warning title={gh_title} (warn-only)::plate-core runtime unavailable; gate downgraded by PLATE_GATES_RUNTIME_UNAVAILABLE=warn."\n'
+        "              else\n"
+        f'                echo "::error title={gh_title}::plate-core runtime unavailable; install plate-core or set PLATE_GATES_RUNTIME_UNAVAILABLE=warn to downgrade."\n'
+        "                exit 1\n"
+        "              fi"
+    )
+
+
 HEADER = """name: PLATE PR Gates
 
 # Required status check context: pr-gates (this job id).
@@ -294,6 +307,7 @@ MAIN_SOURCE_TEMPLATE = """
           github.event_name == 'pull_request_review_comment'
         env:
           GH_TOKEN: ${{ github.token }}
+          PLATE_GATES_RUNTIME_UNAVAILABLE: ${{ vars.PLATE_GATES_RUNTIME_UNAVAILABLE }}
         run: |
           # pr-gates failure marker: main-source
           set -euo pipefail
@@ -313,8 +327,7 @@ MAIN_SOURCE_TEMPLATE = """
             python3 -m pip install --quiet --disable-pip-version-check "plate-core==@@PLATE_CORE_VERSION@@" || true
             if python3 -c "import plate_core.pr_main_source_gate" 2>/dev/null; then
               run_main_source_gate
-            else
-              echo "::warning title=Main source (warn-only)::plate-core runtime unavailable; skipping main-source gate until plate-core is installed."
+            @@MAIN_SOURCE_RUNTIME_ELSE@@
             fi
           fi
 """
@@ -328,6 +341,7 @@ RELEASE_WINDOW_TEMPLATE = """
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
+          PLATE_GATES_RUNTIME_UNAVAILABLE: ${{ vars.PLATE_GATES_RUNTIME_UNAVAILABLE }}
         run: |
           # pr-gates failure marker: release-window
           set -euo pipefail
@@ -346,8 +360,7 @@ RELEASE_WINDOW_TEMPLATE = """
             python3 -m pip install --quiet --disable-pip-version-check "plate-core==@@PLATE_CORE_VERSION@@" || true
             if python3 -c "import plate_core.pr_release_window_gate" 2>/dev/null; then
               run_release_window_gate
-            else
-              echo "::warning title=Release window (warn-only)::plate-core runtime unavailable; skipping release-window gate until plate-core is installed."
+            @@RELEASE_WINDOW_RUNTIME_ELSE@@
             fi
           fi
 """
@@ -377,6 +390,7 @@ REVIEWER_MODEL_TEMPLATE = """
           github.event_name == 'pull_request_review_comment'
         env:
           GH_TOKEN: ${{ github.token }}
+          PLATE_GATES_RUNTIME_UNAVAILABLE: ${{ vars.PLATE_GATES_RUNTIME_UNAVAILABLE }}
         run: |
           # pr-gates failure marker: Reviewer model must differ from author model
           set -euo pipefail
@@ -394,8 +408,7 @@ REVIEWER_MODEL_TEMPLATE = """
             python3 -m pip install --quiet --disable-pip-version-check "plate-core==@@PLATE_CORE_VERSION@@" || true
             if python3 -c "import plate_core.pr_reviewer_model_gate" 2>/dev/null; then
               run_reviewer_model_gate
-            else
-              echo "::warning title=Reviewer model (warn-only)::plate-core runtime unavailable; skipping reviewer model gate until plate-core is installed."
+            @@REVIEWER_MODEL_RUNTIME_ELSE@@
             fi
           fi
 """
@@ -469,10 +482,28 @@ MARK_IMPLEMENTED_TEMPLATE = """
             if python3 -c "import plate_core.gh_actions_mark_implemented" 2>/dev/null; then
               run_mark_implemented
             else
+              # Post-merge side effect, not a merge gate — stay warn-only when runtime is missing.
               echo "::warning title=Integration merge (warn-only)::plate-core runtime unavailable; skipping mark-implemented until plate-core is installed."
             fi
           fi
 """
+
+
+def _fill_enforcing_runtime_else_blocks(text: str) -> str:
+    return (
+        text.replace(
+            "@@MAIN_SOURCE_RUNTIME_ELSE@@",
+            _enforcing_gate_runtime_else(gh_title="Main source"),
+        )
+        .replace(
+            "@@RELEASE_WINDOW_RUNTIME_ELSE@@",
+            _enforcing_gate_runtime_else(gh_title="Release window"),
+        )
+        .replace(
+            "@@REVIEWER_MODEL_RUNTIME_ELSE@@",
+            _enforcing_gate_runtime_else(gh_title="Reviewer model"),
+        )
+    )
 
 
 def build(variant: str) -> str:
@@ -499,18 +530,16 @@ def build(variant: str) -> str:
         _extract_script_block(gates_src, "Gate — feedback resolution")
     )
     validate_run = VALIDATE_PLATE if variant == "plate" else VALIDATE_TEMPLATE
-    main_source_run = (
-        (MAIN_SOURCE_PLATE + RELEASE_WINDOW_PLATE)
-        if variant == "plate"
-        else (MAIN_SOURCE_TEMPLATE + RELEASE_WINDOW_TEMPLATE).replace(
-            "@@PLATE_CORE_VERSION@@", _plate_core_pip_version()
-        )
-    )
-    reviewer_run = (
-        REVIEWER_MODEL_PLATE
-        if variant == "plate"
-        else REVIEWER_MODEL_TEMPLATE.replace("@@PLATE_CORE_VERSION@@", _plate_core_pip_version())
-    )
+    if variant == "plate":
+        main_source_run = MAIN_SOURCE_PLATE + RELEASE_WINDOW_PLATE
+        reviewer_run = REVIEWER_MODEL_PLATE
+    else:
+        template_gates = _fill_enforcing_runtime_else_blocks(
+            MAIN_SOURCE_TEMPLATE + RELEASE_WINDOW_TEMPLATE + REVIEWER_MODEL_TEMPLATE
+        ).replace("@@PLATE_CORE_VERSION@@", _plate_core_pip_version())
+        main_marker = "      - name: Gate — reviewer model"
+        main_source_run, reviewer_run = template_gates.split(main_marker, 1)
+        reviewer_run = main_marker + reviewer_run
     body = HEADER.replace("@@LINUX_RUNS_ON@@", LINUX_RUNS_ON_VAR_EXPRESSION)
     body = body.replace("@@TITLE_SCRIPT@@", title_script)
     body = body.replace("@@ISSUE_LINK_SCRIPT@@", issue_link_script)
