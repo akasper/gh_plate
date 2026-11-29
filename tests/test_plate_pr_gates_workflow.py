@@ -124,33 +124,33 @@ class PlatePrGatesRuntimeUnavailableTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("bash"), "bash required")
     def test_template_runtime_fallback_else_executes_fail_closed_and_warn(self) -> None:
-        block = _extract_step_run_block(self.payload, "Gate — main source")
-        fallback = _extract_post_pip_runtime_fallback(block)
-        fail_py = (
-            "import sys\n"
-            "print('refusing plate_core import', file=sys.stderr)\n"
-            "sys.exit(1)\n"
-        )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
-            (tmp / "python3").write_text(fail_py, encoding="utf-8")
-            (tmp / "python3").chmod(0o755)
-            code, out = _bash_runtime_fallback_script(
-                fallback_body=fallback,
-                env={"PLATE_GATES_RUNTIME_UNAVAILABLE": ""},
-                python3=tmp / "python3",
-                tmp=tmp,
-            )
-            self.assertEqual(code, 1, msg=out)
-            self.assertIn("::error title=Main source::", out)
-            code_warn, out_warn = _bash_runtime_fallback_script(
-                fallback_body=fallback,
-                env={"PLATE_GATES_RUNTIME_UNAVAILABLE": "warn"},
-                python3=tmp / "python3",
-                tmp=tmp,
-            )
-            self.assertEqual(code_warn, 0, msg=out_warn)
-            self.assertIn("::warning title=Main source (warn-only)::", out_warn)
+        # Stub python3 is a real shell script that always fails, so no import
+        # probe can succeed through an ambient interpreter or `import` binary.
+        stub = "#!/bin/sh\nexit 1\n"
+        for step_name, title, _ in ENFORCING_TEMPLATE_GATES:
+            with self.subTest(gate=step_name):
+                block = _extract_step_run_block(self.payload, step_name)
+                fallback = _extract_post_pip_runtime_fallback(block)
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    tmp = Path(tmpdir)
+                    (tmp / "python3").write_text(stub, encoding="utf-8")
+                    (tmp / "python3").chmod(0o755)
+                    code, out = _bash_runtime_fallback_script(
+                        fallback_body=fallback,
+                        env={"PLATE_GATES_RUNTIME_UNAVAILABLE": ""},
+                        python3=tmp / "python3",
+                        tmp=tmp,
+                    )
+                    self.assertEqual(code, 1, msg=out)
+                    self.assertIn(f"::error title={title}::", out)
+                    code_warn, out_warn = _bash_runtime_fallback_script(
+                        fallback_body=fallback,
+                        env={"PLATE_GATES_RUNTIME_UNAVAILABLE": "warn"},
+                        python3=tmp / "python3",
+                        tmp=tmp,
+                    )
+                    self.assertEqual(code_warn, 0, msg=out_warn)
+                    self.assertIn(f"::warning title={title} (warn-only)::", out_warn)
 
     def test_mark_implemented_stays_warn_only_post_merge_side_effect(self) -> None:
         self.assertIn(
