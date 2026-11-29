@@ -50,8 +50,10 @@ def _yaml_script(script: str) -> str:
 
 def _enforcing_gate_runtime_else(*, gh_title: str) -> str:
     """Bash else-branch when plate-core cannot be imported (enforcing pr-gates steps)."""
+    # Placeholder @@*_RUNTIME_ELSE@@ sits on a line already indented 12 spaces; do not
+    # prefix the `else` line again or the generated YAML over-indents (#1571).
     return (
-        "            else\n"
+        "else\n"
         '              if [ "${PLATE_GATES_RUNTIME_UNAVAILABLE:-}" = "warn" ]; then\n'
         f'                echo "::warning title={gh_title} (warn-only)::plate-core runtime unavailable; gate downgraded by PLATE_GATES_RUNTIME_UNAVAILABLE=warn."\n'
         "              else\n"

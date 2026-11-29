@@ -421,7 +421,7 @@ jobs:
             python3 -m pip install --quiet --disable-pip-version-check "plate-core==0.12.0" || true
             if python3 -c "import plate_core.pr_main_source_gate" 2>/dev/null; then
               run_main_source_gate
-                        else
+            else
               if [ "${PLATE_GATES_RUNTIME_UNAVAILABLE:-}" = "warn" ]; then
                 echo "::warning title=Main source (warn-only)::plate-core runtime unavailable; gate downgraded by PLATE_GATES_RUNTIME_UNAVAILABLE=warn."
               else
@@ -458,7 +458,7 @@ jobs:
             python3 -m pip install --quiet --disable-pip-version-check "plate-core==0.12.0" || true
             if python3 -c "import plate_core.pr_release_window_gate" 2>/dev/null; then
               run_release_window_gate
-                        else
+            else
               if [ "${PLATE_GATES_RUNTIME_UNAVAILABLE:-}" = "warn" ]; then
                 echo "::warning title=Release window (warn-only)::plate-core runtime unavailable; gate downgraded by PLATE_GATES_RUNTIME_UNAVAILABLE=warn."
               else
@@ -493,7 +493,7 @@ jobs:
             python3 -m pip install --quiet --disable-pip-version-check "plate-core==0.12.0" || true
             if python3 -c "import plate_core.pr_reviewer_model_gate" 2>/dev/null; then
               run_reviewer_model_gate
-                        else
+            else
               if [ "${PLATE_GATES_RUNTIME_UNAVAILABLE:-}" = "warn" ]; then
                 echo "::warning title=Reviewer model (warn-only)::plate-core runtime unavailable; gate downgraded by PLATE_GATES_RUNTIME_UNAVAILABLE=warn."
               else
