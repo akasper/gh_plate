@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "plate-core"
-version = "0.12.0"
+version = "0.12.1"
 description = "Product Lifecycle Automation Toolkit and Engine (PLATE): core library, gh extension, and MCP server for GitHub-native methodology automation"
 readme = "README.md"
 requires-python = ">=3.10"
