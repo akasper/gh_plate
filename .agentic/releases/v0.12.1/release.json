@@ -1,0 +1,87 @@
+{
+  "version": "0.12.1",
+  "summary": "PLATE 0.12.1 -- 6 change(s): babysit-act-harden-1474, e2e-ffmpeg-apt-update-1515, marker-merge-safe-import-1477, plates-on-issue-closed-trusted-harvest-1472, pr-gates-runtime-fail-closed-1571....",
+  "cut_at": "2026-11-29T02:16:20Z",
+  "fragment_count": 6,
+  "fragment_slugs": [
+    "babysit-act-harden-1474",
+    "e2e-ffmpeg-apt-update-1515",
+    "marker-merge-safe-import-1477",
+    "plates-on-issue-closed-trusted-harvest-1472",
+    "pr-gates-runtime-fail-closed-1571",
+    "release-ceremony-harden-1488"
+  ],
+  "entries": [
+    {
+      "change_type": "fix",
+      "surface": "src/plate_core/pr_babysit.py",
+      "migration_impact": "Agents running babysit --act against fork PRs or the wrong checkout now get a clear refusal instead of a risky unpinned force-push.",
+      "agent_notes": "Cross-repo PRs, missing headRefOid, fetch origin/<head> before lease compare (fail-closed on fetch failure or stale SHA vs headRefOid), merge-base existence check (refuse unrelated histories), REST label/author enrich (fail-closed when labels unreadable), authorship fetch fail-closed, push-remote validation via `git remote get-url --push --all origin`, collab force_push, and credential-redacted errors. Push uses --force-with-lease=refs/heads/<branch>:<oid>.",
+      "links": [
+        "#1474"
+      ]
+    },
+    {
+      "change_type": "bug",
+      "surface": "src/plate_core/template_payload/.github/workflows/test-e2e.yml, payload_surface windows GIF job",
+      "migration_impact": "Adopters should import the updated test-e2e workflow or add apt-get update to any copied ffmpeg install step.",
+      "agent_notes": "",
+      "links": [
+        "#1515"
+      ]
+    },
+    {
+      "change_type": "fix",
+      "surface": "plate_core.self_migrate.plan_marker_merge, plate_core.import_payload, plate_core.template_payload.resolve_conflict_plan",
+      "migration_impact": "Run `gh plate import-payload --apply` (or call `record_marker_merge_bases`) once before the first `--apply-markers` if bases were never recorded. Safe re-import no longer overwrites customized labels/templates unless content still matches the last import hash.",
+      "agent_notes": ""
+    },
+    {
+      "change_type": "fix",
+      "surface": ".github/workflows/plates-on-issue-closed.yml",
+      "migration_impact": "Downstream repos that relied on automatic `.agentic/COSTS.md` commits from this workflow should aggregate costs via `gh plate costs` or copy rows from `PLATE-USAGE-COST-ROW` comments. Re-import or sync the updated workflow from plate_core template payload.",
+      "agent_notes": "After upgrading, closing Feature/Question issues still requires a USAGE REPORT block from OWNER/MEMBER/COLLABORATOR (or allow-listed bots). Workflow no longer needs contents:write.",
+      "links": [
+        "#1472"
+      ]
+    },
+    {
+      "change_type": "fix",
+      "surface": "template payload plate-pr-gates.yml (main-source, release-window, reviewer-model)",
+      "migration_impact": "Consumer repos that customized the pip-install fallback on main-source, release-window, or reviewer-model steps should regenerate plate-pr-gates from plate-core or merge the fail-closed else branch. Set repository variable PLATE_GATES_RUNTIME_UNAVAILABLE=warn only if you intentionally accept a green pr-gates check when PyPI or the pin is unavailable.",
+      "agent_notes": "Do not rely on a missing plate-core install to skip main-source, release-window, or reviewer-model enforcement. Prefer pinning plate-core in the workflow or vendoring src/plate_core.",
+      "migration_guidance": [
+        "1. Run `python scripts/build_plate_pr_gates_workflow.py` after upgrading plate-core, or `gh plate import-payload` to refresh `.github/workflows/plate-pr-gates.yml`.",
+        "2. If you copied the old warn-only else branch into a fork, replace it with the fail-closed block or set `PLATE_GATES_RUNTIME_UNAVAILABLE=warn` at repo or workflow scope.",
+        "3. mark-implemented remains warn-only; no action required for that step unless you customized it separately."
+      ],
+      "links": [
+        "#1571"
+      ]
+    },
+    {
+      "change_type": "fix",
+      "surface": "src/plate_core/release.py, .github/workflows/release.yml, gh plate release finalize",
+      "migration_impact": "Run gh plate release finalize with --apply for live finalize; ensure PLATE_APP_ID and PLATE_APP_PRIVATE_KEY are set on akasper/plate so tag pushes trigger PyPI and gh-plate publishers.",
+      "agent_notes": "Regression tests cover publish-on-merge wiring, dry-run side-effect freedom, window cleanup on closed cut-cycle issues, milestone inheritance, and per-line Closes blocks.",
+      "links": [
+        "#1488",
+        "#1473"
+      ]
+    }
+  ],
+  "media": [],
+  "media_summary": {
+    "n_total": 0,
+    "n_pending": 0,
+    "n_approved": 0,
+    "n_rejected": 0,
+    "ready_for_release": false,
+    "has_media": false,
+    "pending": [],
+    "approved": []
+  },
+  "media_markdown": "",
+  "closes_block": "Closes #1474\nCloses #1515\nCloses #1472\nCloses #1571\nCloses #1488\nCloses #1473",
+  "cut_cycle_next_release_issue": 1487
+}
