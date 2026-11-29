@@ -14,6 +14,26 @@ def _fast_forward_release_job_block(workflow: str) -> str:
     return workflow.split("fast-forward-release-branches:", 1)[1].split("\n  deploy:", 1)[0]
 
 
+FF_SECRET_GATE_IF = (
+    "${{ env.PLATE_FF_APP_ID != '' && env.PLATE_FF_APP_PRIVATE_KEY != '' }}"
+)
+
+
+def _fast_forward_step_if(relative_path: str, step_name: str) -> str | None:
+    """Return a fast-forward job step's ``if`` expression (None when the step omits ``if``)."""
+    doc = yaml.safe_load(read_text(relative_path))
+    job = (doc.get("jobs") or {}).get("fast-forward-release-branches")
+    if not isinstance(job, dict):
+        raise AssertionError(f"{relative_path}: missing fast-forward-release-branches job")
+    for step in job.get("steps") or []:
+        if isinstance(step, dict) and step.get("name") == step_name:
+            cond = step.get("if")
+            return str(cond).strip() if cond is not None else None
+    raise AssertionError(
+        f"{relative_path}: fast-forward job has no step named {step_name!r}"
+    )
+
+
 def _step_if_secrets_violations(relative_path: str) -> list[str]:
     """GitHub rejects `secrets.*` in step-level `if:` expressions; map secrets to job env instead (#1444)."""
     text = read_text(relative_path)
@@ -187,12 +207,87 @@ class NativeGitHubPrIntegrationTests(unittest.TestCase):
         self.assertIn('git tag "${RELEASE_TAG}" "${MERGE_SHA}"', workflow)
         self.assertIn('git push origin "refs/tags/${RELEASE_TAG}"', workflow)
 
+    def test_release_workflow_tag_push_uses_lifecycle_app_token(self):
+        for rel in (
+            ".github/workflows/release.yml",
+            "src/plate_core/template_payload/.github/workflows/release.yml",
+        ):
+            workflow = read_text(rel)
+            self.assertIn("Require lifecycle App token for tag push on official repo", workflow)
+            self.assertIn("id: plate-app-token", workflow)
+            self.assertIn(
+                "token: ${{ steps.plate-app-token.outputs.token || github.token }}",
+                workflow,
+            )
+            checkout_idx = workflow.index("uses: actions/checkout@v4")
+            token_step_idx = workflow.index("id: plate-app-token")
+            self.assertLess(token_step_idx, checkout_idx, msg=rel)
+            tag_job = workflow.split("fast-forward-release-branches:")[0]
+            self.assertIn("permission-contents: write", tag_job, msg=rel)
+
+    def test_release_workflow_waits_for_publishers_after_tag_push(self):
+        workflow = read_text(".github/workflows/release.yml")
+        self.assertIn("verify-release-publishers:", workflow)
+        self.assertIn("verify_publishers", workflow)
+        self.assertIn(
+            "needs.tag-release-merge.outputs.verify_publishers == 'true'",
+            workflow,
+        )
+        self.assertNotIn(
+            "needs.tag-release-merge.outputs.tag_pushed == 'true'",
+            workflow,
+        )
+        self.assertIn("plate_core.release_publish_gate", workflow)
+        self.assertIn("verify_publishers=true", workflow)
+
     def test_release_workflow_fast_forward_job_can_comment_on_issues(self):
         workflow = read_text(".github/workflows/release.yml")
         job_block = _fast_forward_release_job_block(workflow)
         self.assertIn("post_release_fast_forward_comment", workflow)
         self.assertIn("issues: write", job_block)
         self.assertIn("contents: write", job_block)
+
+    def test_release_workflow_fast_forward_installs_plate_core_before_python(self):
+        """#1501: FF job installs pinned plate-core before plate_core.release on adopter checkouts."""
+        for rel in (
+            ".github/workflows/release.yml",
+            "src/plate_core/template_payload/.github/workflows/release.yml",
+        ):
+            block = _fast_forward_release_job_block(read_text(rel))
+            self.assertIn("Install pinned plate-core for fast-forward", block)
+            self.assertIn("id: plate-core-ff", block)
+            self.assertIn("${RUNNER_TEMP}/plate-core-ff-venv", block)
+            self.assertIn('plate-core==0.12.0', block)
+            self.assertIn("steps.plate-core-ff.outputs.ff_python", block)
+            self.assertIn("fast_forward_release_branches", block)
+            install_marker = "Install pinned plate-core for fast-forward"
+            ff_marker = "Fast-forward release branches to tag (no force push)"
+            self.assertIn(install_marker, block, msg=f"missing install step in {rel}")
+            self.assertIn(ff_marker, block, msg=f"missing fast-forward step in {rel}")
+            install_idx = block.index(install_marker)
+            ff_idx = block.index(ff_marker)
+            self.assertLess(install_idx, ff_idx)
+
+    def test_release_workflow_ff_install_shares_secret_gate_with_plate_core_step(self):
+        """Install and plate_core.release fast-forward steps use the same secrets gate (#1507 review)."""
+        install_name = "Install pinned plate-core for fast-forward"
+        ff_name = "Fast-forward release branches to tag (no force push)"
+        for rel in (
+            ".github/workflows/release.yml",
+            "src/plate_core/template_payload/.github/workflows/release.yml",
+        ):
+            install_if = _fast_forward_step_if(rel, install_name)
+            ff_if = _fast_forward_step_if(rel, ff_name)
+            self.assertEqual(
+                install_if,
+                ff_if,
+                msg=f"{rel}: install and fast-forward step if: must match",
+            )
+            self.assertEqual(install_if, FF_SECRET_GATE_IF, msg=rel)
+            text = read_text(rel)
+            job_block = _fast_forward_release_job_block(text)
+            self.assertIn("PLATE_FF_APP_ID: ${{ secrets.PLATE_APP_ID }}", job_block)
+            self.assertIn("PLATE_FF_APP_PRIVATE_KEY: ${{ secrets.PLATE_APP_PRIVATE_KEY }}", job_block)
 
     def test_release_workflow_fast_forward_uses_app_token_and_missing_secret_fallback(self):
         """#1438: FF job uses create-github-app-token; warns and skips push without secrets."""

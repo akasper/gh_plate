@@ -5,13 +5,13 @@
   },
   "metadata": {
     "description": "Public GitHub Copilot CLI marketplace for PLATE plugin installs.",
-    "version": "0.12.0"
+    "version": "0.12.1"
   },
   "plugins": [
     {
       "name": "plate-core",
       "description": "PLATE core plugin \u2014 context-first agent + MCP wiring for compatible CLI agents.",
-      "version": "0.12.0",
+      "version": "0.12.1",
       "repository": "https://github.com/akasper/plate",
       "license": "MIT",
       "source": "plugin",
