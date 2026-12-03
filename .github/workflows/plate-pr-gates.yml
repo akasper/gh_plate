@@ -497,12 +497,8 @@ jobs:
             const fragmentPath = /^\.agentic\/releases\/(?:unreleased|epic-\d+-[^\/]+)\/[^\/]+\.json$/i;
             const hasReleaseChangeFile = changed.some((file) => fragmentPath.test(file));
             if (!hasReleaseChangeFile) {
-              core.setFailed(
-                'Feature and Hardening pull requests must include a release fragment JSON under .agentic/releases/unreleased/<slug>.json or .agentic/releases/epic-<NNN>-<slug>/<file>.json. ' +
-                'See .agentic/releases/unreleased/README.md for the required schema. ' +
-                'If this PR is not a Feature or Hardening PR, remove the type label.'
-              );
-            }
+                          core.setFailed('Feature and Hardening pull requests must include a release fragment JSON under .agentic/releases/unreleased/<slug>.json or .agentic/releases/epic-<NNN>-<slug>/<file>.json. See .agentic/releases/unreleased/README.md for the required schema. If this PR is not a Feature or Hardening PR, remove the type label.');
+                        }
 
 
       - name: Gate — Feature release fragment (skip notice)

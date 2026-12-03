@@ -10,7 +10,7 @@ class PrDocumentationGateReleaseNotesTests(unittest.TestCase):
         workflow = (REPO_ROOT / ".github" / "workflows" / "plate-pr-gates.yml").read_text(encoding="utf-8")
 
         self.assertIn(".agentic/releases/", workflow)
-        self.assertIn("per-feature change files", workflow)
+        self.assertIn("release fragment JSON", workflow)
         self.assertNotIn("CURRENT.md", workflow)
 
 

@@ -57,13 +57,31 @@ def release_fragment_path_js_expression() -> str:
     return f"/{body}/"
 
 
+def _release_fragment_gate_set_failed_js() -> str:
+    """First line of core.setFailed for the Feature/Hardening fragment gate."""
+    text = RELEASE_FRAGMENT_GATE_FAILURE_LINES.replace("'", "\\'")
+    return f"core.setFailed('{text}');"
+
+
 def inject_release_fragment_gate_script(script: str) -> str:
-    """Replace hand-written fragmentPath regex with the generated JS expression (#1576 review)."""
+    """Replace hand-written fragmentPath regex and failure copy with generated values (#1576)."""
     expr = release_fragment_path_js_expression()
     if not _FRAGMENT_PATH_JS_ASSIGN_RE.search(script):
         raise ValueError("Feature fragment gate script missing const fragmentPath assignment")
     line = f"const fragmentPath = {expr};"
-    return _FRAGMENT_PATH_JS_ASSIGN_RE.sub(lambda _m: line, script, count=1)
+    script = _FRAGMENT_PATH_JS_ASSIGN_RE.sub(lambda _m: line, script, count=1)
+    # Replace multi-line setFailed for fragment gate
+    fail_re = re.compile(
+        r"if \(!hasReleaseChangeFile\) \{\s*core\.setFailed\([^;]+\);\s*\}",
+        re.DOTALL,
+    )
+    if not fail_re.search(script):
+        raise ValueError("Feature fragment gate script missing hasReleaseChangeFile failure block")
+    return fail_re.sub(
+        f"if (!hasReleaseChangeFile) {{\n              {_release_fragment_gate_set_failed_js()}\n            }}",
+        script,
+        count=1,
+    )
 
 # Status check contexts superseded by PLATE_PR_GATES_CHECK_NAME.
 DEPRECATED_PR_GATE_CHECK_CONTEXTS: frozenset[str] = frozenset(
@@ -108,7 +126,7 @@ PR_GATE_STEP_CONTRACTS: tuple[dict[str, str], ...] = (
     },
     {
         "step_name": "Gate — Feature release fragment",
-        "failure_marker": "per-feature change files",
+        "failure_marker": "release fragment JSON",
     },
     {
         "step_name": "Gate — feedback resolution",
