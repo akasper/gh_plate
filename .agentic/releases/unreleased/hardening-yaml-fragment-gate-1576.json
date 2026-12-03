@@ -1,0 +1,14 @@
+{
+  "slug": "hardening-yaml-fragment-gate-1576",
+  "change_type": "fix",
+  "surface": ".github/ISSUE_TEMPLATE/hardening.yml, .github/workflows/plate-pr-gates.yml, src/plate_core/pr_gates_checks.py, src/plate_core/pr_gates_contract.py",
+  "summary": "Fix hardening issue template YAML parse error and tighten Feature/Hardening release-fragment gate to unreleased or epic paths only.",
+  "migration_impact": "Sync .github/ISSUE_TEMPLATE/hardening.yml and plate-pr-gates.yml from plate-core; Feature/Hardening PRs can no longer pass the fragment gate by touching versioned release JSON.",
+  "migration_guidance": [
+    "1. Run gh plate import-payload or copy updated hardening.yml and plate-pr-gates.yml from plate-core.",
+    "2. Ensure new Feature/Hardening PRs add fragments under .agentic/releases/unreleased/<slug>.json (or epic-* directories)."
+  ],
+  "agent_notes": "Do not rely on edits under .agentic/releases/vX.Y.Z/ to satisfy plate-pr-gates release_fragment.",
+  "breaking": false,
+  "links": ["#1576"]
+}

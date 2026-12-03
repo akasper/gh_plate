@@ -107,6 +107,22 @@ class HardeningPrTypeTests(unittest.TestCase):
             )
         )
 
+    def test_versioned_release_json_does_not_satisfy_fragment_gate(self):
+        self.assertIsNotNone(
+            check_feature_release_fragment(
+                ["Feature"],
+                [".agentic/releases/v0.11.0/fragments/hardening-issue-type-1456.json"],
+            )
+        )
+
+    def test_epic_fragment_directory_still_accepted(self):
+        self.assertIsNone(
+            check_feature_release_fragment(
+                ["Feature"],
+                [".agentic/releases/epic-123-delete-boondoggles/change.json"],
+            )
+        )
+
     def test_hardening_requires_closing_keyword(self):
         failure = check_strict_closing_keyword(
             "Refs #1456\n",

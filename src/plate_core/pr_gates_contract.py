@@ -30,6 +30,12 @@ PLATE_PR_GATES_LABELS: frozenset[str] = frozenset(
 
 PLATE_PR_GATES_LABELS_JSON = '["Feature","Bug","Documentation","Feedback Response","Hardening","no-issue","Release","main-source-override","release-window-override","release-window:open"]'
 
+# Matches Feature/Hardening fragment paths enforced by plate-pr-gates and gh plate pr verify (#1576).
+RELEASE_FRAGMENT_PATH_RE = re.compile(
+    r"^\.agentic/releases/(?:unreleased|epic-\d+-[^/]+)/[^/]+\.json$",
+    re.IGNORECASE,
+)
+
 # Status check contexts superseded by PLATE_PR_GATES_CHECK_NAME.
 DEPRECATED_PR_GATE_CHECK_CONTEXTS: frozenset[str] = frozenset(
     {
@@ -341,6 +347,14 @@ def validate_feature_fragment_ignores_removed_files(text: str) -> list[str]:
     if 'status !== "removed"' not in block and "status !== 'removed'" not in block:
         errors.append(
             'Feature fragment gate must filter listFiles with status !== "removed"'
+        )
+    if "hasLegacyFile" in block:
+        errors.append(
+            "Feature fragment gate must not accept versioned .agentic/releases/**/*.json paths (#1576)"
+        )
+    if "fragmentPath" not in block and "hasFragment" not in block:
+        errors.append(
+            "Feature fragment gate must match unreleased or epic-* JSON fragment paths (#1576)"
         )
     return errors
 
