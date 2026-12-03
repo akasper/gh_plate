@@ -508,7 +508,15 @@ class VerifySelfMigrateTests(unittest.TestCase):
         self.assertTrue(report["ready"])
         self.assertEqual(report["failures"], [])
         ids = {c["id"] for c in report["checks"]}
-        self.assertEqual(ids, {"no_drift", "adoption_core_ready", "plate_config_valid"})
+        self.assertEqual(
+            ids,
+            {
+                "no_drift",
+                "adoption_core_ready",
+                "plate_config_valid",
+                "workflow_runs_on_fork_guard",
+            },
+        )
         self.assertFalse(report["auto_apply"])
 
     def test_verify_ready_when_goals_are_namespaced(self):
