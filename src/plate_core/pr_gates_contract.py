@@ -36,6 +36,35 @@ RELEASE_FRAGMENT_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FRAGMENT_PATH_JS_ASSIGN_RE = re.compile(
+    r"const fragmentPath =\s*(?:\n\s*)?/[^;]+/i?;",
+    re.MULTILINE,
+)
+
+RELEASE_FRAGMENT_GATE_FAILURE_LINES = (
+    "Feature and Hardening pull requests must include a release fragment JSON under "
+    ".agentic/releases/unreleased/<slug>.json or .agentic/releases/epic-<NNN>-<slug>/<file>.json. "
+    "See .agentic/releases/unreleased/README.md for the required schema. "
+    "If this PR is not a Feature or Hardening PR, remove the type label."
+)
+
+
+def release_fragment_path_js_expression() -> str:
+    """ECMAScript RegExp literal for plate-pr-gates (flags match IGNORECASE on Python regex)."""
+    body = RELEASE_FRAGMENT_PATH_RE.pattern.replace("/", r"\/")
+    if RELEASE_FRAGMENT_PATH_RE.flags & re.IGNORECASE:
+        return f"/{body}/i"
+    return f"/{body}/"
+
+
+def inject_release_fragment_gate_script(script: str) -> str:
+    """Replace hand-written fragmentPath regex with the generated JS expression (#1576 review)."""
+    expr = release_fragment_path_js_expression()
+    if not _FRAGMENT_PATH_JS_ASSIGN_RE.search(script):
+        raise ValueError("Feature fragment gate script missing const fragmentPath assignment")
+    line = f"const fragmentPath = {expr};"
+    return _FRAGMENT_PATH_JS_ASSIGN_RE.sub(lambda _m: line, script, count=1)
+
 # Status check contexts superseded by PLATE_PR_GATES_CHECK_NAME.
 DEPRECATED_PR_GATE_CHECK_CONTEXTS: frozenset[str] = frozenset(
     {
@@ -147,6 +176,7 @@ def validate_merged_pr_gates_workflow(text: str) -> list[str]:
     errors.extend(validate_closing_keyword_parsing_contract(text))
     errors.extend(validate_sidebar_link_replay_contract(text))
     errors.extend(validate_feature_fragment_ignores_removed_files(text))
+    errors.extend(validate_feature_fragment_js_regex_matches_python(text))
     return errors
 
 
@@ -355,6 +385,22 @@ def validate_feature_fragment_ignores_removed_files(text: str) -> list[str]:
     if "fragmentPath" not in block and "hasFragment" not in block:
         errors.append(
             "Feature fragment gate must match unreleased or epic-* JSON fragment paths (#1576)"
+        )
+    return errors
+
+
+def validate_feature_fragment_js_regex_matches_python(text: str) -> list[str]:
+    """Workflow JS fragmentPath must match RELEASE_FRAGMENT_PATH_RE (#1576 review P2)."""
+    errors: list[str] = []
+    expected = release_fragment_path_js_expression()
+    frag_idx = text.find("Gate — Feature release fragment")
+    if frag_idx < 0:
+        return errors
+    block = text[frag_idx : frag_idx + 2500]
+    if expected not in block:
+        errors.append(
+            f"Feature fragment gate must use generated JS regex {expected!r} "
+            "(run scripts/build_plate_pr_gates_workflow.py)"
         )
     return errors
 

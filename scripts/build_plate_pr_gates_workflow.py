@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 import sys
 
 sys.path.insert(0, str(ROOT / "src"))
+from plate_core.pr_gates_contract import inject_release_fragment_gate_script  # noqa: E402
 from plate_core.workflow_runs_on import LINUX_RUNS_ON_VAR_EXPRESSION  # noqa: E402
 
 
@@ -518,9 +519,11 @@ def build(variant: str) -> str:
         _extract_script_block(gates_src, "Gate — Feature release fragment (labels)")
     )
     feature_fragment_script = _yaml_script(
-        _extract_script_block(
-            gates_src,
-            "Gate — Feature release fragment\n        if: |\n          (github.event_name == 'pull_request' ||\n           github.event_name == 'pull_request_review' ||\n           github.event_name == 'pull_request_review_comment') &&\n          steps.feature_labels.outputs.is_feature == 'true'",
+        inject_release_fragment_gate_script(
+            _extract_script_block(
+                gates_src,
+                "Gate — Feature release fragment\n        if: |\n          (github.event_name == 'pull_request' ||\n           github.event_name == 'pull_request_review' ||\n           github.event_name == 'pull_request_review_comment') &&\n          steps.feature_labels.outputs.is_feature == 'true'",
+            )
         )
     )
     release_detect_script = _yaml_script(

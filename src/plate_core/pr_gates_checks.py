@@ -150,7 +150,8 @@ def check_feature_release_fragment(labels: list[str], changed_paths: list[str]) 
         return None
     return GateFailure(
         "release_fragment",
-        "Add a release fragment under `.agentic/releases/unreleased/<slug>.json` "
+        "Add a release fragment JSON under `.agentic/releases/unreleased/<slug>.json` "
+        "or `.agentic/releases/epic-<NNN>-<slug>/<file>.json` "
         "(see `.agentic/releases/unreleased/README.md`).",
     )
 
