@@ -2157,6 +2157,10 @@ def fast_forward_release_branches(
                 }
                 if plan_only:
                     blocked["squash_merged_status"] = "unknown_in_preview"
+                else:
+                    blocked["squash_merged_status"] = (
+                        "suspected" if squash_suspected else "not_suspected"
+                    )
                 if squash_suspected:
                     recovery = format_release_finalize_recovery_command(ver)
                     blocked["recovery_command"] = recovery
@@ -2362,7 +2366,16 @@ def format_fast_forward_failure_comment(result: dict) -> str:
                 "The branch is not an ancestor of the tag commit; unshipped commits were not reset.",
             ]
         )
-        if blocked.get("squash_merged_suspected"):
+        if blocked.get("squash_merged_status") == "unknown_in_preview":
+            lines.extend(
+                [
+                    "",
+                    "Squash-merge detection was **skipped** in preview mode (no fetch into this checkout).",
+                    "Re-run finalize with `--apply` to evaluate squash-merge suspicion "
+                    "(preview never prints a destructive recovery command).",
+                ]
+            )
+        elif blocked.get("squash_merged_suspected"):
             recovery = blocked.get("recovery_command") or result.get("recovery_command")
             lines.extend(
                 [
