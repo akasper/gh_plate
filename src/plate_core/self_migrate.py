@@ -1277,8 +1277,9 @@ def verify_self_migrate(
         next_cmd = adoption.get("next_command") or "gh plate adopt --json"
 
     note = (
-        "Post-migrate verify offline (#965). "
-        "ready=true means no pin/payload drift, adoption core_ready, and valid .plate when present. "
+        "Post-migrate verify offline (#965/#1587). "
+        "ready=true means no pin/payload drift, adoption core_ready, valid .plate when present, "
+        "and no blocking workflow runs-on fork-guard findings (stale guarded action.yml is advisory only). "
         "Run gh plate health for remote GitHub signals."
     )
     if not ready:
@@ -1322,7 +1323,7 @@ def verify_self_migrate(
         "next_command": next_cmd,
         "auto_apply": False,
         "note": note,
-        "related_issues": ["#965", "#649", "#939", "#947", "#633", "#654"],
+        "related_issues": ["#965", "#649", "#939", "#947", "#633", "#654", "#1587"],
         "ask_user_question": {
             "question": (
                 f"Self-migrate verify ready={ready} (failures={failures or 'none'}). Next?"

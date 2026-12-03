@@ -409,9 +409,18 @@ def cmd_validate(args: argparse.Namespace) -> int:
         print(json.dumps(report))
         return 0 if report.get("ok") else 1
     if report.get("ok"):
-        print("Workflow runs-on: OK (fork guard + plate-select-runs-on action)")
+        adv = report.get("advisory_count") or 0
+        if adv:
+            print(f"Workflow runs-on: OK (blocking=0, advisory={adv})")
+            for line in report.get("formatted_advisory") or []:
+                print(f"  {line}")
+        else:
+            print("Workflow runs-on: OK (fork guard + plate-select-runs-on action)")
         return 0
-    print(f"Workflow runs-on: {report.get('finding_count')} finding(s)")
+    print(
+        f"Workflow runs-on: blocking={report.get('blocking_count')} "
+        f"advisory={report.get('advisory_count', 0)}"
+    )
     for line in report.get("formatted") or []:
         print(f"  {line}")
     stale = report.get("findings")
@@ -846,6 +855,8 @@ def cmd_self_migrate(args: argparse.Namespace) -> int:
         print(f"Mode: {report.get('mode')} rewrites={report.get('rewrite_count')} written={report.get('files_written')}")
         for row in report.get("rewrites") or []:
             print(f"  - {row.get('path')}:{row.get('line')}")
+        for row in report.get("skipped_manual") or []:
+            print(f"  - skip {row.get('path')}:{row.get('line')} ({row.get('reason')})")
         if report.get("stale_plate_select_action"):
             print(
                 "Stale plate-select-runs-on action.yml still differs from payload "

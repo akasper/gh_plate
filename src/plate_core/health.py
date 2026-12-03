@@ -766,11 +766,12 @@ def get_health(
         wo = summarize_workflow_runs_on_audit(repo_root if repo_root is not None else ".")
         workflow_runs_on_ok = bool(wo.get("ok"))
         workflow_runs_on_findings = list(wo.get("formatted") or [])
+        blocking_lines = list(wo.get("formatted_blocking") or [])
         if not workflow_runs_on_ok:
             errors.append(
-                "workflow_runs_on: bare or stale runner selection — "
-                + "; ".join(workflow_runs_on_findings[:3])
-                + (f" (+{len(workflow_runs_on_findings) - 3} more)" if len(workflow_runs_on_findings) > 3 else "")
+                "workflow_runs_on: blocking — "
+                + "; ".join(blocking_lines[:3])
+                + (f" (+{len(blocking_lines) - 3} more)" if len(blocking_lines) > 3 else "")
             )
     except Exception as e:
         errors.append(f"workflow_runs_on: {e}")
