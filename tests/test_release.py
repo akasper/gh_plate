@@ -1563,6 +1563,8 @@ class FinalizeAutomationTests(unittest.TestCase):
         self.assertNotIn("--force-hard-reset", comment)
         self.assertIn("skipped", comment.lower())
         self.assertIn("`--apply`", comment)
+        self.assertIn("GitHub release", comment)
+        self.assertIn("not a dry diagnostic", comment)
 
     @patch("plate_core.release.run_hidden")
     def test_diff_bump_only_fails_closed_on_git_error(self, mock_run):
