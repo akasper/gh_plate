@@ -48,6 +48,13 @@ RELEASE_FRAGMENT_GATE_FAILURE_LINES = (
     "If this PR is not a Feature or Hardening PR, remove the type label."
 )
 
+# Unique substring for validate_merged_pr_gates_workflow (must stay in injected setFailed text).
+RELEASE_FRAGMENT_GATE_FAILURE_MARKER = "release fragment JSON"
+if RELEASE_FRAGMENT_GATE_FAILURE_MARKER not in RELEASE_FRAGMENT_GATE_FAILURE_LINES:
+    raise RuntimeError(
+        "RELEASE_FRAGMENT_GATE_FAILURE_MARKER must be a substring of RELEASE_FRAGMENT_GATE_FAILURE_LINES"
+    )
+
 
 def release_fragment_path_js_expression() -> str:
     """ECMAScript RegExp literal for plate-pr-gates (flags match IGNORECASE on Python regex)."""
@@ -126,7 +133,7 @@ PR_GATE_STEP_CONTRACTS: tuple[dict[str, str], ...] = (
     },
     {
         "step_name": "Gate — Feature release fragment",
-        "failure_marker": "release fragment JSON",
+        "failure_marker": RELEASE_FRAGMENT_GATE_FAILURE_MARKER,
     },
     {
         "step_name": "Gate — feedback resolution",
