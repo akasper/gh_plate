@@ -1204,6 +1204,75 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn("private", create_action.detail.lower())
 
     @patch("plate_core.bootstrap.get_health")
+    def test_dry_run_missing_repo_lists_labels_and_questions_without_404(self, mock_get_health):
+        """#1592: planned repo creation skips label and Question listings that would 404."""
+        mock_get_health.return_value = HealthReport(
+            repo="akasper/missing-greenfield",
+            label_coverage_ok=False,
+            missing_labels=["Feature"],
+            binary_artifacts_tracked=0,
+            branch_protection_enabled=False,
+            open_epic_count=0,
+            status="warn",
+            goals_page_present=False,
+            open_question_count=0,
+            plate_config_present=False,
+            plate_config_valid=False,
+            curiosity_answers_present=False,
+        )
+        client = Mock()
+        label_list_called = {"value": False}
+        question_list_called = {"value": False}
+
+        def api_side(endpoint, *a, **k):
+            endpoint = str(endpoint)
+            if endpoint == "repos/akasper/missing-greenfield":
+                raise GhApiError("HTTP 404 Not Found")
+            if endpoint.endswith("/labels?per_page=100&page=1"):
+                label_list_called["value"] = True
+                raise GhApiError("gh: Not Found (HTTP 404)")
+            if "/issues?" in endpoint and "labels=Question" in endpoint:
+                question_list_called["value"] = True
+                raise GhApiError("gh: Not Found (HTTP 404)")
+            if endpoint.startswith("repos/akasper/missing-greenfield/contents/"):
+                raise GhApiError("HTTP 404 Not Found")
+            return {}
+
+        client.api.side_effect = api_side
+        with _make_template_root() as tmpdir:
+            template_root = Path(tmpdir)
+            _write_template_file(
+                template_root,
+                ".github/labels.yml",
+                """
+- name: Feature
+  color: "0e8a16"
+  description: "Issue type: feature."
+""".strip()
+                + "\n",
+            )
+            with patch(
+                "plate_core.bootstrap.resolve_template_source",
+                return_value=(template_root, "explicit_path"),
+            ):
+                report = run_bootstrap(
+                    "akasper/missing-greenfield",
+                    apply_mode=False,
+                    client=client,
+                    adopt=False,
+                )
+
+        self.assertFalse(label_list_called["value"])
+        self.assertFalse(question_list_called["value"])
+        create_action = next(a for a in report.actions if a.name == "create-github-repo")
+        self.assertEqual(create_action.state, "planned")
+        label_actions = [a for a in report.actions if a.name == "sync-label"]
+        self.assertTrue(label_actions)
+        self.assertTrue(all(a.state == "planned" for a in label_actions))
+        seed = next(a for a in report.actions if a.name == "seed-initial-questions")
+        self.assertEqual(seed.state, "planned")
+
+    @patch("plate_core.bootstrap.get_health")
     def test_apply_creates_missing_repository_then_bootstraps(self, mock_get_health):
         """#1185: apply creates the GitHub repo when repos/ returns 404."""
         mock_get_health.return_value = HealthReport(

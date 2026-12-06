@@ -1,0 +1,10 @@
+{
+  "slug": "bootstrap-dry-run-missing-repo-1592",
+  "change_type": "fix",
+  "surface": "plate_core.bootstrap, plate_core.github_labels",
+  "summary": "Bootstrap dry-run against a not-yet-created repository no longer fails on label or open-Question API reads; the full plan including repo creation prints with exit 0.",
+  "migration_impact": "No downstream migration. Greenfield `gh plate bootstrap --repo owner/new --greenfield` dry-runs work before `gh repo create`.",
+  "agent_notes": "When bootstrapping a new private repo, dry-run first without creating the GitHub repo manually.",
+  "breaking": false,
+  "links": ["#1592"]
+}
