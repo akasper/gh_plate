@@ -8,6 +8,8 @@ Cloudflare Worker **`plate-docs`** serves PLATE process documentation from the r
 
 Epic [#1508](https://github.com/akasper/plate/issues/1508).
 
+Adopter pointer and custom deployments: `docs/migration/process-docs-service.md` (default endpoint) and `docs/migration/custom-process-docs-endpoint.md` ([#1512](https://github.com/akasper/plate/issues/1512)).
+
 ## Versioning (git tags, not Worker URL paths)
 
 There are **no** `/latest/` or `/v0.12.0/` URL prefixes. The served version is whatever **release tag** you had checked out when you ran `npm run bundle` before deploy. MCP `version` must be that tag or `latest` (meaning “this deployment”).

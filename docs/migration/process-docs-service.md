@@ -1,5 +1,7 @@
 # Migrating from copied PLATE guides to plateprocess.dev
 
+**Custom endpoint (fork or self-host):** [custom-process-docs-endpoint.md](./custom-process-docs-endpoint.md) — deploy your own Worker and point `.plate` → `process_docs` at it ([#1512](https://github.com/akasper/plate/issues/1512)).
+
 If your repository adopted PLATE **before** the process-docs service (#1508 / #1511),
 `gh plate import-payload` likely copied PLATE guides under `docs/` or `docs/plate/`.
 
@@ -35,4 +37,4 @@ Keep **product** documentation and any customized wiki pages (for example `docs/
 - [#1503](https://github.com/akasper/plate/issues/1503) — imported guides conflicting with product `docs/` layout.
 - Epic [#1508](https://github.com/akasper/plate/issues/1508) — hosted process docs + MCP.
 
-Custom hosting: [custom-process-docs-endpoint.md](./custom-process-docs-endpoint.md).
+Custom hosting: see [custom-process-docs-endpoint.md](./custom-process-docs-endpoint.md).
