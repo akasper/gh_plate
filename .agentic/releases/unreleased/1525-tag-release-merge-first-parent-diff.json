@@ -1,0 +1,14 @@
+{
+  "slug": "1525-tag-release-merge-first-parent-diff",
+  "change_type": "fix",
+  "surface": "src/plate_core/template_payload/.github/workflows/release.yml",
+  "summary": "Resolve versioned release.json on merged Release PRs by diffing the merge commit against its first parent instead of single-arg git diff-tree.",
+  "migration_impact": "Adopter repos that customized the tag-release-merge \"Resolve release artifact version\" step should port the same first-parent git diff pattern so merge-commit Release PRs tag correctly.",
+  "migration_guidance": [
+    "1. Update `.github/workflows/release.yml` tag-release-merge to use `git diff --name-only \"${MERGE_SHA}^1\" \"${MERGE_SHA}\"` (with checkout `fetch-depth: 0`) when listing versioned `.agentic/releases/vX.Y.Z/release.json` files.",
+    "2. Remove the single-argument `git diff-tree --no-commit-id --name-only -r \"${MERGE_SHA}\"` form, which returns no paths for merge commits."
+  ],
+  "agent_notes": "Release PR merges to main are merge commits; artifact discovery must compare against the first parent. akasper/plate's own release workflow uses validate_release_workspace on disk and is unaffected.",
+  "breaking": false,
+  "links": ["#1525"]
+}

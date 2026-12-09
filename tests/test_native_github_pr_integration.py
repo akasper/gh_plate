@@ -1,3 +1,5 @@
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -206,6 +208,70 @@ class NativeGitHubPrIntegrationTests(unittest.TestCase):
         self.assertIn("github.event.pull_request.merge_commit_sha", workflow)
         self.assertIn('git tag "${RELEASE_TAG}" "${MERGE_SHA}"', workflow)
         self.assertIn('git push origin "refs/tags/${RELEASE_TAG}"', workflow)
+
+    def test_template_release_workflow_lists_artifacts_via_first_parent_diff(self):
+        """#1525: merge commits need diff against first parent, not single-arg diff-tree."""
+        rel = "src/plate_core/template_payload/.github/workflows/release.yml"
+        workflow = read_text(rel)
+        tag_job = workflow.split("fast-forward-release-branches:", 1)[0]
+        self.assertIn('git diff --name-only "${MERGE_SHA}^1" "${MERGE_SHA}"', tag_job)
+        self.assertNotIn(
+            'git diff-tree --no-commit-id --name-only -r "${MERGE_SHA}"',
+            tag_job,
+        )
+        checkout_block = tag_job.split("uses: actions/checkout@v4", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("fetch-depth: 0", checkout_block)
+
+    def test_merge_commit_release_json_resolves_with_parent_diff(self):
+        """Regression for #1525: one-arg diff-tree is empty on merge commits."""
+        release_rel = ".agentic/releases/v0.1.0/release.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=root, check=True)
+            subprocess.run(["git", "checkout", "-q", "-b", "main"], cwd=root, check=True)
+            (root / "README.md").write_text("main\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "main init"], cwd=root, check=True)
+
+            subprocess.run(["git", "checkout", "-q", "-b", "release-v0.1.0"], cwd=root, check=True)
+            rel_path = root / release_rel
+            rel_path.parent.mkdir(parents=True, exist_ok=True)
+            rel_path.write_text('{"version": "0.1.0"}\n', encoding="utf-8")
+            subprocess.run(["git", "add", release_rel], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "release artifacts"], cwd=root, check=True)
+
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+            subprocess.run(
+                ["git", "merge", "--no-ff", "-q", "-m", "Merge release-v0.1.0", "release-v0.1.0"],
+                cwd=root,
+                check=True,
+            )
+            merge_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=root, text=True
+            ).strip()
+
+            broken = subprocess.check_output(
+                [
+                    "git",
+                    "diff-tree",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-r",
+                    merge_sha,
+                ],
+                cwd=root,
+                text=True,
+            )
+            self.assertEqual(broken.strip(), "")
+
+            fixed = subprocess.check_output(
+                ["git", "diff", "--name-only", f"{merge_sha}^1", merge_sha],
+                cwd=root,
+                text=True,
+            )
+            self.assertIn(release_rel, fixed.splitlines())
 
     def test_release_workflow_tag_push_uses_lifecycle_app_token(self):
         for rel in (
