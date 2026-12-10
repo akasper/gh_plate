@@ -1,0 +1,14 @@
+{
+  "slug": "1584-orchestrator-private-checkout",
+  "change_type": "fix",
+  "surface": ".github/workflows/plates-agentic-orchestrator.yml, src/plate_core/template_payload/.github/workflows/plates-agentic-orchestrator.yml",
+  "summary": "Remove unused checkout from the placeholder plates-agentic-orchestrator workflow and reduce job permissions so private consumer repos no longer fail with Repository not found (#1584).",
+  "migration_impact": "Adopters on PLATE 0.12.1 or earlier that imported plates-agentic-orchestrator.yml should re-import or copy the updated workflow; without it, private repos can fail at the checkout step when job permissions omit contents.",
+  "migration_guidance": [
+    "1. Run `gh plate import-payload` for `.github/workflows/plates-agentic-orchestrator.yml`, or copy the file from the upgraded plate-core payload.",
+    "2. Confirm the workflow has no `actions/checkout` step and job `permissions` includes only `contents: read` until the orchestrator performs real GitHub API work."
+  ],
+  "agent_notes": "The orchestrator script is still a log-only placeholder (#1478 T5); do not re-add checkout until the job needs the workspace.",
+  "breaking": false,
+  "links": ["#1584"]
+}
