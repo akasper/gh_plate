@@ -996,6 +996,8 @@ def run_bootstrap(
     actions: list[BootstrapAction] = []
     if create_repo_action is not None:
         actions.append(create_repo_action)
+    # Dry-run plans repo creation before GitHub exists; skip remote reads that would 404 (#1592).
+    pending_repo_creation = create_repo_action is not None and not apply_mode
 
     adoption_mode, adoption_signals = detect_adoption_mode(
         health=health,
@@ -1167,6 +1169,7 @@ def run_bootstrap(
             target,
             labels_registry,
             apply=apply_mode,
+            assume_empty_remote=pending_repo_creation,
         )
         for outcome in label_outcomes:
             actions.append(
@@ -1276,9 +1279,12 @@ def run_bootstrap(
 
     # Check if any starter Questions already exist (simple heuristic for now)
     # Use direct API call (per_page=100 sufficient; matches labels/epics patterns in health.py)
-    existing_questions = gh.api(
-        f"repos/{target}/issues?labels=Question&state=open&per_page=100"
-    ) or []
+    if pending_repo_creation:
+        existing_questions: list[dict[str, Any]] = []
+    else:
+        existing_questions = gh.api(
+            f"repos/{target}/issues?labels=Question&state=open&per_page=100"
+        ) or []
     has_starter_questions = any(
         q.get("title", "").startswith("[Question]:") for q in existing_questions
     )
