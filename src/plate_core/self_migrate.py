@@ -397,6 +397,33 @@ def plan_self_migrate(
                 "requires_user_approval": True,
             }
         )
+    workflow_runs_on: dict[str, Any] = {}
+    runs_on_rewrites: dict[str, Any] = {}
+    try:
+        from .workflow_runs_on_audit import (
+            plan_runs_on_guard_rewrites,
+            summarize_workflow_runs_on_audit,
+        )
+
+        workflow_runs_on = summarize_workflow_runs_on_audit(root)
+        runs_on_rewrites = plan_runs_on_guard_rewrites(root, apply=False)
+        if int(runs_on_rewrites.get("rewrite_count") or 0) > 0:
+            steps.append(
+                {
+                    "id": "4b_runs_on_fork_guard",
+                    "description": (
+                        f"Rewrite {runs_on_rewrites['rewrite_count']} bare runs-on line(s) to "
+                        "LINUX_RUNS_ON_VAR_EXPRESSION: gh plate self-migrate --apply-runs-on --json "
+                        "(dry-run review: gh plate validate --json)"
+                    ),
+                    "dry_run_only": False,
+                    "requires_user_approval": True,
+                }
+            )
+    except Exception as exc:  # noqa: BLE001
+        workflow_runs_on = {"ok": False, "error": str(exc)}
+        runs_on_rewrites = {"ok": False, "error": str(exc)}
+
     steps.append(
         {
             "id": "5_marker_aware_review",
@@ -469,10 +496,12 @@ def plan_self_migrate(
         "steps": steps,
         "refresh_paths_present": present_refresh,
         "refresh_paths_missing": missing_refresh,
+        "workflow_runs_on": workflow_runs_on,
+        "runs_on_rewrites": runs_on_rewrites,
         "next_command": next_cmd,
         "auto_apply": False,
         "note": note,
-        "related_issues": ["#939", "#945", "#649", "#633", "#615", "#654"],
+        "related_issues": ["#939", "#945", "#649", "#633", "#615", "#654", "#1587"],
         "ask_user_question": {
             "question": (
                 f"Self-migrate plan ready (target {target}, drift={drift}). Proceed?"
@@ -1216,6 +1245,30 @@ def verify_self_migrate(
             }
         )
 
+    workflow_runs_on_audit: dict[str, Any] = {}
+    try:
+        from .workflow_runs_on_audit import summarize_workflow_runs_on_audit
+
+        workflow_runs_on_audit = summarize_workflow_runs_on_audit(root)
+        checks.append(
+            {
+                "id": "workflow_runs_on_fork_guard",
+                "ok": bool(workflow_runs_on_audit.get("ok")),
+                "detail": workflow_runs_on_audit,
+            }
+        )
+        if not workflow_runs_on_audit.get("ok"):
+            failures.append("workflow_runs_on_fork_guard")
+    except Exception as exc:  # noqa: BLE001
+        checks.append(
+            {
+                "id": "workflow_runs_on_fork_guard",
+                "ok": False,
+                "detail": {"error": str(exc)},
+            }
+        )
+        failures.append("workflow_runs_on_fork_guard_error")
+
     ready = len(failures) == 0
     next_cmd = "gh plate self-migrate --verify --json"
     if drift:
@@ -1224,8 +1277,9 @@ def verify_self_migrate(
         next_cmd = adoption.get("next_command") or "gh plate adopt --json"
 
     note = (
-        "Post-migrate verify offline (#965). "
-        "ready=true means no pin/payload drift, adoption core_ready, and valid .plate when present. "
+        "Post-migrate verify offline (#965/#1587). "
+        "ready=true means no pin/payload drift, adoption core_ready, valid .plate when present, "
+        "and no blocking workflow runs-on fork-guard findings (stale guarded action.yml is advisory only). "
         "Run gh plate health for remote GitHub signals."
     )
     if not ready:
@@ -1265,10 +1319,11 @@ def verify_self_migrate(
             "file_version": plate_cfg.get("file_version"),
             "error": plate_cfg.get("error"),
         },
+        "workflow_runs_on": workflow_runs_on_audit,
         "next_command": next_cmd,
         "auto_apply": False,
         "note": note,
-        "related_issues": ["#965", "#649", "#939", "#947", "#633", "#654"],
+        "related_issues": ["#965", "#649", "#939", "#947", "#633", "#654", "#1587"],
         "ask_user_question": {
             "question": (
                 f"Self-migrate verify ready={ready} (failures={failures or 'none'}). Next?"

@@ -386,9 +386,51 @@ def cmd_health(args: argparse.Namespace) -> int:
         )
         if report.self_migrate_next_command:
             print(f"Self-migrate next: {report.self_migrate_next_command}")
+    if report.workflow_runs_on_ok is not None:
+        count = len(report.workflow_runs_on_findings or [])
+        print(
+            f"Workflow runs-on (#1587): ok={report.workflow_runs_on_ok} findings={count}"
+        )
+        for line in report.workflow_runs_on_findings or []:
+            print(f"  - {line}")
+        if not report.workflow_runs_on_ok:
+            print("Fix: gh plate validate --json; gh plate self-migrate --apply-runs-on --json")
     if report.plate_config_layout_error:
         return 1
     return 0 if report.status != "fail" else 1
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    """Local workflow runs-on fork-guard audit (#1587)."""
+    from .workflow_runs_on_audit import summarize_workflow_runs_on_audit
+
+    report = summarize_workflow_runs_on_audit(getattr(args, "repo_root", ".") or ".")
+    if args.json:
+        print(json.dumps(report))
+        return 0 if report.get("ok") else 1
+    if report.get("ok"):
+        adv = report.get("advisory_count") or 0
+        if adv:
+            print(f"Workflow runs-on: OK (blocking=0, advisory={adv})")
+            for line in report.get("formatted_advisory") or []:
+                print(f"  {line}")
+        else:
+            print("Workflow runs-on: OK (fork guard + plate-select-runs-on action)")
+        return 0
+    print(
+        f"Workflow runs-on: blocking={report.get('blocking_count')} "
+        f"advisory={report.get('advisory_count', 0)}"
+    )
+    for line in report.get("formatted") or []:
+        print(f"  {line}")
+    stale = report.get("findings")
+    if stale and any(f.get("kind") == "stale_plate_select_runs_on" for f in stale):
+        print(
+            "Stale action: regenerate via gh plate import-payload (conservative) "
+            "or scripts/build_workflow_runs_on.py"
+        )
+    print(f"Next: {report.get('next_command')}")
+    return 1
 
 
 def cmd_ci_audit(args: argparse.Namespace) -> int:
@@ -799,6 +841,32 @@ def cmd_self_migrate(args: argparse.Namespace) -> int:
         plan_self_migrate_pr,
         verify_self_migrate,
     )
+
+    if bool(getattr(args, "apply_runs_on", False)):
+        from .workflow_runs_on_audit import plan_runs_on_guard_rewrites
+
+        report = plan_runs_on_guard_rewrites(
+            getattr(args, "repo_root", ".") or ".",
+            apply=True,
+        )
+        if args.json:
+            print(json.dumps(report))
+            return 0 if report.get("ok") else 1
+        print(f"Mode: {report.get('mode')} rewrites={report.get('rewrite_count')} written={report.get('files_written')}")
+        for row in report.get("rewrites") or []:
+            print(f"  - {row.get('path')}:{row.get('line')}")
+        for row in report.get("skipped_manual") or []:
+            print(f"  - skip {row.get('path')}:{row.get('line')} ({row.get('reason')})")
+        if report.get("stale_plate_select_action"):
+            print(
+                "Stale plate-select-runs-on action.yml still differs from payload "
+                "(import-payload or build_workflow_runs_on.py)"
+            )
+        if report.get("errors"):
+            for err in report["errors"]:
+                print(f"Error: {err}")
+        print(report.get("note"))
+        return 0 if report.get("ok") else 1
 
     if bool(getattr(args, "verify", False)):
         report = verify_self_migrate(
@@ -5036,6 +5104,18 @@ def build_parser() -> argparse.ArgumentParser:
     health.add_argument("--json", action="store_true", help="Output JSON")
     health.set_defaults(func=cmd_health)
 
+    validate = sub.add_parser(
+        "validate",
+        help="Validate local workflow runs-on fork guards and plate-select-runs-on (#1587)",
+    )
+    validate.add_argument(
+        "--repo-root",
+        default=".",
+        help="Repository root to scan (default: current directory)",
+    )
+    validate.add_argument("--json", action="store_true", help="Output JSON")
+    validate.set_defaults(func=cmd_validate)
+
     ci = sub.add_parser("ci", help="GitHub Actions CI analysis")
     ci_sub = ci.add_subparsers(dest="ci_command", required=True)
     ci_audit = ci_sub.add_parser(
@@ -5312,6 +5392,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--verify",
         action="store_true",
         help="Offline post-migrate verify: drift + adoption + .plate (#965); no writes",
+    )
+    self_mig.add_argument(
+        "--apply-runs-on",
+        action="store_true",
+        dest="apply_runs_on",
+        help="Rewrite bare runs-on lines to LINUX_RUNS_ON_VAR_EXPRESSION (#1587)",
     )
     self_mig.add_argument("--json", action="store_true", help="Output JSON")
     self_mig.set_defaults(func=cmd_self_migrate)
