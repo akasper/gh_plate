@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .pr_gates_closing import body_has_strict_closing_keyword, parse_strict_closing_issue_numbers
+from .pr_gates_contract import RELEASE_FRAGMENT_PATH_RE
 from .release import (
     RELEASE_INTEGRATION_BRANCHES,
     RELEASE_WINDOW_OPEN_LABEL,
@@ -136,13 +137,7 @@ def check_feature_area_label(labels: list[str]) -> GateFailure | None:
 def has_feature_release_fragment(changed_paths: list[str]) -> bool:
     for raw in changed_paths:
         path = (raw or "").strip()
-        if path.startswith(".agentic/releases/unreleased/") and path.endswith(".json"):
-            return True
-        if (
-            path.startswith(".agentic/releases/")
-            and not path.startswith(".agentic/releases/unreleased/")
-            and path.endswith(".json")
-        ):
+        if RELEASE_FRAGMENT_PATH_RE.match(path):
             return True
     return False
 
@@ -155,7 +150,8 @@ def check_feature_release_fragment(labels: list[str], changed_paths: list[str]) 
         return None
     return GateFailure(
         "release_fragment",
-        "Add a release fragment under `.agentic/releases/unreleased/<slug>.json` "
+        "Add a release fragment JSON under `.agentic/releases/unreleased/<slug>.json` "
+        "or `.agentic/releases/epic-<NNN>-<slug>/<file>.json` "
         "(see `.agentic/releases/unreleased/README.md`).",
     )
 

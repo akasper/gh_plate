@@ -92,6 +92,8 @@ runs-on: ${{ (github.event.repository.private != true || (github.event.pull_requ
 
 **Force import:** `gh plate import-payload --strategy force` overwrites workflow files from the template. Set `CI_RUNS_ON` or `PLATE_RUNS_ON` on the repository so refreshed workflows keep your runner label instead of the default `ubuntu-latest`.
 
+**Fork guard check (#1587):** After upgrading to plate-core 0.12.1+, run `gh plate validate` (or `gh plate health`) to list any workflow `runs-on` lines that still reference `vars.CI_RUNS_ON` / `vars.PLATE_RUNS_ON` without the fork-guard expression, and any stale local `.github/actions/plate-select-runs-on/action.yml` copy. Dry-run rewrites with `gh plate self-migrate --plan --json` (`runs_on_rewrites`); apply with `gh plate self-migrate --apply-runs-on --json`. Regenerate a stale composite action via conservative `import-payload`, not hand edits.
+
 Heavy workflows (`ci.yml`, `test-e2e.yml`) additionally run `plate-select-runs-on` to probe real self-hosted runners before scheduling test jobs. Labels that name only hosted runners (including `ubuntu-latest` and `ubicloud-*`) skip the idle probe.
 <!-- PLATES-CORE:END self-hosted-runner-repository-variables -->
 

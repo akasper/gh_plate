@@ -160,6 +160,9 @@ class HealthReport:
     self_migrate_ready: bool | None = None
     self_migrate_target: str | None = None
     self_migrate_next_command: str | None = None
+    # #1587 fork-guarded runs-on audit (local workflows)
+    workflow_runs_on_ok: bool | None = None
+    workflow_runs_on_findings: list[str] = field(default_factory=list)
     branch_protection_required_contexts: list[str] = field(default_factory=list)
     stale_required_check_contexts: list[str] = field(default_factory=list)
     missing_recommended_check_contexts: list[str] = field(default_factory=list)
@@ -755,6 +758,24 @@ def get_health(
     except Exception as e:
         errors.append(f"self_migrate: {e}")
 
+    workflow_runs_on_ok: bool | None = None
+    workflow_runs_on_findings: list[str] = []
+    try:
+        from .workflow_runs_on_audit import summarize_workflow_runs_on_audit
+
+        wo = summarize_workflow_runs_on_audit(repo_root if repo_root is not None else ".")
+        workflow_runs_on_ok = bool(wo.get("ok"))
+        workflow_runs_on_findings = list(wo.get("formatted") or [])
+        blocking_lines = list(wo.get("formatted_blocking") or [])
+        if not workflow_runs_on_ok:
+            errors.append(
+                "workflow_runs_on: blocking — "
+                + "; ".join(blocking_lines[:3])
+                + (f" (+{len(blocking_lines) - 3} more)" if len(blocking_lines) > 3 else "")
+            )
+    except Exception as e:
+        errors.append(f"workflow_runs_on: {e}")
+
     report = HealthReport(
         repo=target,
         label_coverage_ok=label_ok,
@@ -801,5 +822,7 @@ def get_health(
         self_migrate_ready=self_migrate_ready,
         self_migrate_target=self_migrate_target,
         self_migrate_next_command=self_migrate_next_command,
+        workflow_runs_on_ok=workflow_runs_on_ok,
+        workflow_runs_on_findings=workflow_runs_on_findings,
     )
     return report

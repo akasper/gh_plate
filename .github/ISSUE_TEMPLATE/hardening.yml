@@ -45,7 +45,9 @@ body:
     id: release_fragment
     attributes:
       label: Release fragment
-      description: Hardening PRs require a fragment under `.agentic/releases/unreleased/<slug>.json` with `change_type: "hardening"`.
+      description: >-
+        Hardening PRs require a fragment under `.agentic/releases/unreleased/<slug>.json`
+        with change_type "hardening".
     validations:
       required: true
   - type: textarea

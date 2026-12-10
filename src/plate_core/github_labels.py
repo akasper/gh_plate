@@ -52,12 +52,27 @@ def _label_entry_from_api(raw: dict[str, Any]) -> dict[str, str]:
     return {"name": name, "color": color, "description": description}
 
 
-def fetch_repository_labels(gh: GhClient, repo: str) -> list[dict[str, str]]:
+def _is_repo_not_found_error(error: GhApiError) -> bool:
+    message = str(error).lower()
+    return "404" in message or "not found" in message
+
+
+def fetch_repository_labels(
+    gh: GhClient,
+    repo: str,
+    *,
+    allow_missing_repo: bool = False,
+) -> list[dict[str, str]]:
     """Return label records from GitHub (handles simple pagination)."""
     collected: list[dict[str, str]] = []
     page = 1
     while True:
-        batch = gh.api(f"repos/{repo}/labels?per_page=100&page={page}")
+        try:
+            batch = gh.api(f"repos/{repo}/labels?per_page=100&page={page}")
+        except GhApiError as error:
+            if allow_missing_repo and page == 1 and _is_repo_not_found_error(error):
+                return []
+            raise
         if not batch:
             break
         if not isinstance(batch, list):
@@ -101,6 +116,7 @@ def sync_repository_labels_from_registry(
     registry_path: Path,
     *,
     apply: bool,
+    assume_empty_remote: bool = False,
 ) -> list[LabelSyncOutcome]:
     """Ensure every label in ``registry_path`` exists with canonical name, color, and description.
 
@@ -108,7 +124,10 @@ def sync_repository_labels_from_registry(
     instead of creating a duplicate. Never deletes labels.
     """
     entries = load_labels_from_yaml(registry_path)
-    existing = fetch_repository_labels(gh, repo)
+    if assume_empty_remote:
+        existing: list[dict[str, str]] = []
+    else:
+        existing = fetch_repository_labels(gh, repo)
     by_lower: dict[str, dict[str, str]] = {}
     for item in existing:
         by_lower[item["name"].lower()] = item

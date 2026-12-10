@@ -1,0 +1,15 @@
+{
+  "slug": "1587-fork-guard-runs-on-audit",
+  "change_type": "bug",
+  "surface": "gh plate validate, gh plate health, gh plate self-migrate",
+  "summary": "Detect bare vars.CI_RUNS_ON/PLATE_RUNS_ON workflow runs-on lines missing the fork guard and stale plate-select-runs-on action.yml; self-migrate can rewrite bare lines to LINUX_RUNS_ON_VAR_EXPRESSION (#1587).",
+  "migration_impact": "Adopters on pre-0.12.1 bare runs-on expressions should run gh plate validate, then gh plate self-migrate --apply-runs-on after review; refresh stale composite actions via import-payload.",
+  "migration_guidance": [
+    "Run gh plate validate --json after upgrading plate-core to 0.12.1+.",
+    "Review gh plate self-migrate --plan --json runs_on_rewrites; apply with gh plate self-migrate --apply-runs-on --json.",
+    "When validate reports a stale plate-select-runs-on action.yml, use gh plate import-payload --strategy conservative instead of hand-editing the action."
+  ],
+  "agent_notes": "Skips fromJSON(needs.*.outputs.runs_on) probe outputs and plate-runs-on action inputs. Reporting-only for stale action.yml; import-payload remains the repair path.",
+  "breaking": false,
+  "links": ["#1587", "#1214", "#1489"]
+}

@@ -94,7 +94,7 @@ jobs:
           fi
           release_file_count="$(printf '%s\n' "${release_files}" | sed '/^$/d' | wc -l | tr -d ' ')"
           if [ "${release_file_count}" -ne 1 ]; then
-            echo "Expected exactly one versioned release artifact in merged Release commit ${MERGE_SHA}, found ${release_file_count}."
+            echo "::error::Expected exactly one versioned release artifact in merged Release commit ${MERGE_SHA}, found ${release_file_count}."
             printf '%s\n' "${release_files}"
             exit 1
           fi
