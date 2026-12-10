@@ -1,0 +1,10 @@
+{
+  "slug": "process-docs-custom-endpoint-guide-1512",
+  "change_type": "docs",
+  "surface": "docs/migration",
+  "summary": "Adopter guide for forking or self-hosting PLATE process docs, deploying the services/process-docs Worker, and pointing .plate process_docs at a custom base_url/mcp_url/version pin. Refs #1512 / Epic #1508.",
+  "migration_impact": "Documentation only. Custom hosting still requires manual Wrangler deploy; no new CLI or schema keys.",
+  "agent_notes": "States single-tag-per-deployment MCP semantics and lists epic out-of-scope items (multi-version URL, auth, CI deploy).",
+  "breaking": false,
+  "links": ["#1512", "#1508", "#1511"]
+}
