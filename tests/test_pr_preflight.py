@@ -107,6 +107,50 @@ class HardeningPrTypeTests(unittest.TestCase):
             )
         )
 
+    def test_versioned_release_json_does_not_satisfy_fragment_gate(self):
+        self.assertIsNotNone(
+            check_feature_release_fragment(
+                ["Feature"],
+                [".agentic/releases/v0.11.0/fragments/hardening-issue-type-1456.json"],
+            )
+        )
+
+    def test_epic_fragment_directory_still_accepted(self):
+        self.assertIsNone(
+            check_feature_release_fragment(
+                ["Feature"],
+                [".agentic/releases/epic-123-delete-boondoggles/change.json"],
+            )
+        )
+
+    def test_release_fragment_path_rejects_invalid_paths(self):
+        rejects = [
+            ".agentic/releases/unreleased/nested/extra.json",
+            ".agentic/releases/unreleased/foo.txt",
+            ".agentic/releases/v0.11.0/fragments/x.json",
+            ".agentic/releases/epic-abc-slug/change.json",
+            ".agentic/releases/epic-123/change.json",
+            ".agentic/releases/epic-123-/change.json",
+            ".agentic/releases/epic-123-slug/nested/extra.json",
+        ]
+        accepts = [
+            ".agentic/releases/unreleased/slug.json",
+            ".agentic/Releases/Unreleased/slug.JSON",
+            ".agentic/releases/epic-99-splines/spline.json",
+        ]
+        for path in rejects:
+            with self.subTest(path=path, expect="reject"):
+                self.assertIsNotNone(
+                    check_feature_release_fragment(["Feature"], [path]),
+                    msg=path,
+                )
+        for path in accepts:
+            with self.subTest(path=path, expect="accept"):
+                self.assertIsNone(
+                    check_feature_release_fragment(["Feature"], [path]),
+                    msg=path,
+                )
+
     def test_hardening_requires_closing_keyword(self):
         failure = check_strict_closing_keyword(
             "Refs #1456\n",

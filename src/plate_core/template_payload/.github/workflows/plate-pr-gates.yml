@@ -554,27 +554,11 @@ jobs:
               .filter((file) => file.status !== 'removed')
               .map((file) => file.filename);
             core.info(`Changed files:\n${changed.join('\n')}`);
-            // Fragment-first: require a fragment in .agentic/releases/unreleased/
-            const hasFragment = changed.some(
-              (file) =>
-                file.startsWith('.agentic/releases/unreleased/') &&
-                file.endsWith('.json')
-            );
-            // Also accept legacy flat files for backward compat
-            const hasLegacyFile = changed.some(
-              (file) =>
-                file.startsWith('.agentic/releases/') &&
-                !file.startsWith('.agentic/releases/unreleased/') &&
-                file.endsWith('.json')
-            );
-            const hasReleaseChangeFile = hasFragment || hasLegacyFile;
+            const fragmentPath = /^\.agentic\/releases\/(?:unreleased|epic-\d+-[^\/]+)\/[^\/]+\.json$/i;
+            const hasReleaseChangeFile = changed.some((file) => fragmentPath.test(file));
             if (!hasReleaseChangeFile) {
-              core.setFailed(
-                'Feature and Hardening pull requests must include per-feature change files (a release fragment) in .agentic/releases/unreleased/<slug>.json. ' +
-                'See .agentic/releases/unreleased/README.md for the required schema. ' +
-                'If this PR is not a Feature or Hardening PR, remove the type label.'
-              );
-            }
+                          core.setFailed('Feature and Hardening pull requests must include a release fragment JSON under .agentic/releases/unreleased/<slug>.json or .agentic/releases/epic-<NNN>-<slug>/<file>.json. See .agentic/releases/unreleased/README.md for the required schema. If this PR is not a Feature or Hardening PR, remove the type label.');
+                        }
 
 
       - name: Gate — Feature release fragment (skip notice)

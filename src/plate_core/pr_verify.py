@@ -21,7 +21,7 @@ from .pr_babysit import (
 )
 from .procutil import run_hidden
 from .pr_gates_closing import body_has_strict_closing_keyword
-from .pr_gates_contract import RECOMMENDED_REQUIRED_CHECK_CONTEXTS
+from .pr_gates_contract import RECOMMENDED_REQUIRED_CHECK_CONTEXTS, RELEASE_FRAGMENT_PATH_RE
 from .pr_watch_guards import (
     compute_raw_ci_state,
     fetch_required_check_contexts,
@@ -39,10 +39,7 @@ PR_TYPE_LABELS: tuple[str, ...] = (
 PR_TYPE_BY_LOWER = {name.lower(): name for name in PR_TYPE_LABELS}
 FRAGMENT_REQUIRED_PR_TYPES: frozenset[str] = frozenset({"Feature", "Hardening"})
 AREA_LABEL_RE = re.compile(r"^area:", re.IGNORECASE)
-RELEASE_FRAGMENT_RE = re.compile(
-    r"^\.agentic/releases/(?:unreleased|epic-\d+-[^/]+)/[^/]+\.json$",
-    re.IGNORECASE,
-)
+RELEASE_FRAGMENT_RE = RELEASE_FRAGMENT_PATH_RE
 FAIL_CONCLUSIONS = frozenset(
     {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "error"}
 )
