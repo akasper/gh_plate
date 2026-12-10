@@ -1,3 +1,6 @@
+import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -12,6 +15,47 @@ def read_text(relative_path: str) -> str:
 
 def _fast_forward_release_job_block(workflow: str) -> str:
     return workflow.split("fast-forward-release-branches:", 1)[1].split("\n  deploy:", 1)[0]
+
+
+_RELEASE_JSON_IN_MERGE_RE = re.compile(
+    r"^\.agentic/releases/v[0-9]+\.[0-9]+\.[0-9]+/release\.json$"
+)
+
+
+def _tag_release_merge_job(relative_path: str) -> dict:
+    doc = yaml.safe_load(read_text(relative_path))
+    job = (doc.get("jobs") or {}).get("tag-release-merge")
+    if not isinstance(job, dict):
+        raise AssertionError(f"{relative_path}: missing tag-release-merge job")
+    return job
+
+
+def _list_versioned_release_json_in_merge(cwd: Path, merge_sha: str) -> list[str]:
+    """Mirror adopter tag-release-merge resolver git logic (#1457 / #1525)."""
+    parent_proc = subprocess.run(
+        ["git", "rev-parse", f"{merge_sha}^1"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+    )
+    parent_sha = (parent_proc.stdout or "").strip() if parent_proc.returncode == 0 else ""
+    if parent_sha:
+        argv = [
+            "git",
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            parent_sha,
+            merge_sha,
+        ]
+    else:
+        argv = ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", merge_sha]
+    proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        return []
+    paths = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    return [path for path in paths if _RELEASE_JSON_IN_MERGE_RE.match(path)]
 
 
 FF_SECRET_GATE_IF = (
@@ -206,6 +250,129 @@ class NativeGitHubPrIntegrationTests(unittest.TestCase):
         self.assertIn("github.event.pull_request.merge_commit_sha", workflow)
         self.assertIn('git tag "${RELEASE_TAG}" "${MERGE_SHA}"', workflow)
         self.assertIn('git push origin "refs/tags/${RELEASE_TAG}"', workflow)
+
+    def test_template_release_workflow_merge_warning_is_plate_core_free(self):
+        """#1455: adopter release.yml must not import plate_core before tagging."""
+        for rel in (
+            ".github/workflows/release.yml",
+            "src/plate_core/template_payload/.github/workflows/release.yml",
+        ):
+            workflow = read_text(rel)
+            if "Warn when Release PR merge may break" not in workflow:
+                continue
+            warn_block = workflow.split("Warn when Release PR merge may break", 1)[1].split(
+                "Resolve release", 1
+            )[0]
+            self.assertIn("continue-on-error: true", warn_block)
+            self.assertIn("git rev-list --parents", warn_block)
+            self.assertNotIn("plate_core.release", warn_block)
+            self.assertNotIn("PYTHONPATH", warn_block)
+
+    def test_template_release_workflow_artifact_resolver_diffs_first_parent(self):
+        payload = read_text("src/plate_core/template_payload/.github/workflows/release.yml")
+        self.assertIn('git rev-parse "${MERGE_SHA}^1"', payload)
+        self.assertIn(
+            'git diff-tree --no-commit-id --name-only -r "${parent_sha}" "${MERGE_SHA}"',
+            payload,
+        )
+        self.assertIn(
+            "::error::Expected exactly one versioned release artifact in merged Release commit ${MERGE_SHA}",
+            payload,
+        )
+
+    def test_template_tag_release_merge_checkout_fetches_full_history(self):
+        rel = "src/plate_core/template_payload/.github/workflows/release.yml"
+        job = _tag_release_merge_job(rel)
+        checkout_steps = [
+            step
+            for step in job.get("steps") or []
+            if isinstance(step, dict) and step.get("uses") == "actions/checkout@v4"
+        ]
+        self.assertEqual(len(checkout_steps), 1, msg=rel)
+        self.assertEqual(checkout_steps[0].get("with", {}).get("fetch-depth"), 0)
+
+    def _init_release_merge_fixture(self, tmp: str) -> Path:
+        root = Path(tmp)
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=root, check=True)
+        subprocess.run(["git", "checkout", "-q", "-b", "main"], cwd=root, check=True)
+        (root / "README.md").write_text("main\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "main init"], cwd=root, check=True)
+        return root
+
+    def test_release_merge_commit_resolver_finds_one_release_json(self):
+        """#1525: merge commits must diff against first parent."""
+        release_rel = ".agentic/releases/v0.1.0/release.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._init_release_merge_fixture(tmp)
+            subprocess.run(["git", "checkout", "-q", "-b", "release-v0.1.0"], cwd=root, check=True)
+            rel_path = root / release_rel
+            rel_path.parent.mkdir(parents=True, exist_ok=True)
+            rel_path.write_text('{"version": "0.1.0"}\n', encoding="utf-8")
+            subprocess.run(["git", "add", release_rel], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "release artifacts"], cwd=root, check=True)
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+            subprocess.run(
+                ["git", "merge", "--no-ff", "-q", "-m", "Merge release-v0.1.0", "release-v0.1.0"],
+                cwd=root,
+                check=True,
+            )
+            merge_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            broken = subprocess.check_output(
+                ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", merge_sha],
+                cwd=root,
+                text=True,
+            )
+            self.assertEqual(broken.strip(), "")
+            self.assertEqual(_list_versioned_release_json_in_merge(root, merge_sha), [release_rel])
+
+    def test_release_merge_commit_resolver_fails_closed_on_zero_or_two_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._init_release_merge_fixture(tmp)
+            subprocess.run(["git", "checkout", "-q", "-b", "noop-branch"], cwd=root, check=True)
+            (root / "notes.txt").write_text("noop\n", encoding="utf-8")
+            subprocess.run(["git", "add", "notes.txt"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "no release artifact"], cwd=root, check=True)
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+            subprocess.run(
+                ["git", "merge", "--no-ff", "-q", "-m", "Merge noop-branch", "noop-branch"],
+                cwd=root,
+                check=True,
+            )
+            merge_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            self.assertEqual(_list_versioned_release_json_in_merge(root, merge_sha), [])
+
+            subprocess.run(["git", "checkout", "-q", "-b", "release-v0.2.0"], cwd=root, check=True)
+            for version in ("0.1.0", "0.2.0"):
+                rel = f".agentic/releases/v{version}/release.json"
+                rel_path = root / rel
+                rel_path.parent.mkdir(parents=True, exist_ok=True)
+                rel_path.write_text(f'{{"version": "{version}"}}\n', encoding="utf-8")
+                subprocess.run(["git", "add", rel], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "two release artifacts"], cwd=root, check=True)
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+            subprocess.run(
+                ["git", "merge", "--no-ff", "-q", "-m", "Merge two artifacts", "release-v0.2.0"],
+                cwd=root,
+                check=True,
+            )
+            two_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            self.assertEqual(len(_list_versioned_release_json_in_merge(root, two_sha)), 2)
+
+    def test_release_single_parent_commit_resolver_finds_one_release_json(self):
+        """Single-parent (fast-forward / squash-shaped) commits keep one-arg diff-tree fallback."""
+        release_rel = ".agentic/releases/v0.1.0/release.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._init_release_merge_fixture(tmp)
+            rel_path = root / release_rel
+            rel_path.parent.mkdir(parents=True, exist_ok=True)
+            rel_path.write_text('{"version": "0.1.0"}\n', encoding="utf-8")
+            subprocess.run(["git", "add", release_rel], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "single-parent release"], cwd=root, check=True)
+            merge_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            self.assertEqual(_list_versioned_release_json_in_merge(root, merge_sha), [release_rel])
 
     def test_release_workflow_tag_push_uses_lifecycle_app_token(self):
         for rel in (
