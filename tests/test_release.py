@@ -1465,6 +1465,55 @@ class FinalizeAutomationTests(unittest.TestCase):
 
     @patch("plate_core.release._release_git_root")
     @patch("plate_core.release.run_hidden")
+    def test_fast_forward_apply_blocked_squash_merged_status_not_suspected(self, mock_run, mock_root):
+        mock_root.return_value = Path("/tmp/repo")
+        tag_commit = "c" * 40
+        branch_tip = "d" * 40
+
+        def fake_run(argv, **kwargs):
+            if argv[:3] == ["git", "ls-remote", "--tags"]:
+                return type("P", (), {"stdout": f"{tag_commit} refs/tags/v1.0.0", "returncode": 0})()
+            if argv[:3] == ["git", "ls-remote", "--heads"]:
+                if argv[4] == "release-minor":
+                    return type("P", (), {"stdout": f"{branch_tip} refs/heads/release-minor", "returncode": 0})()
+                return type("P", (), {"stdout": "", "returncode": 0})()
+            if argv[:2] == ["git", "fetch"]:
+                return type("P", (), {"stdout": "", "returncode": 0})()
+            if argv[:2] == ["git", "rev-parse"]:
+                ref = argv[2]
+                if ref == "refs/tags/v1.0.0":
+                    return type("P", (), {"stdout": tag_commit, "returncode": 0})()
+                if ref == "origin/release-minor":
+                    return type("P", (), {"stdout": branch_tip, "returncode": 0})()
+                if ref.endswith("^{tree}"):
+                    base = ref.removesuffix("^{tree}")
+                    if base == tag_commit:
+                        return type("P", (), {"stdout": "tagtree", "returncode": 0})()
+                    return type("P", (), {"stdout": "branchtree", "returncode": 0})()
+            if argv[:3] == ["git", "merge-base", "--is-ancestor"]:
+                return type("P", (), {"stdout": "", "returncode": 1})()
+            if argv[:3] == ["git", "diff", "--name-only"]:
+                return type("P", (), {"stdout": "src/unrelated.py", "returncode": 0})()
+            if argv[:3] == ["git", "rev-list", "--parents"]:
+                return type("P", (), {"stdout": f"{tag_commit} parentmain parentmain2", "returncode": 0})()
+            if argv[:2] == ["git", "log"] and "--format=%s" in argv:
+                return type("P", (), {"stdout": "Merge pull request #99", "returncode": 0})()
+            if argv[:3] == ["git", "log", "--oneline"]:
+                return type("P", (), {"stdout": "deadbeef diverged", "returncode": 0})()
+            raise AssertionError(argv)
+
+        mock_run.side_effect = fake_run
+        info = fast_forward_release_branches(
+            "v1.0.0",
+            apply=True,
+            branches=("release-minor",),
+        )
+        self.assertFalse(info.get("ok"))
+        self.assertFalse(info.get("squash_merged_suspected"))
+        self.assertEqual(info["blocked"].get("squash_merged_status"), "not_suspected")
+
+    @patch("plate_core.release._release_git_root")
+    @patch("plate_core.release.run_hidden")
     def test_fast_forward_preview_squash_suspect_missing_ref_no_hard_reset(self, mock_run, mock_root):
         """Preview must not recommend --force-hard-reset when local refs are missing (#1575 review)."""
         mock_root.return_value = Path("/tmp/repo")
@@ -1512,6 +1561,10 @@ class FinalizeAutomationTests(unittest.TestCase):
         self.assertEqual(info["blocked"].get("squash_merged_status"), "unknown_in_preview")
         comment = format_fast_forward_failure_comment(info)
         self.assertNotIn("--force-hard-reset", comment)
+        self.assertIn("skipped", comment.lower())
+        self.assertIn("`--apply`", comment)
+        self.assertIn("GitHub release", comment)
+        self.assertIn("not a dry diagnostic", comment)
 
     @patch("plate_core.release.run_hidden")
     def test_diff_bump_only_fails_closed_on_git_error(self, mock_run):
@@ -1585,6 +1638,7 @@ class FinalizeAutomationTests(unittest.TestCase):
         )
         self.assertFalse(info.get("ok"))
         self.assertTrue(info.get("squash_merged_suspected"))
+        self.assertEqual(info["blocked"].get("squash_merged_status"), "suspected")
         self.assertEqual(
             info.get("recovery_command"),
             format_release_finalize_recovery_command("0.10.0"),

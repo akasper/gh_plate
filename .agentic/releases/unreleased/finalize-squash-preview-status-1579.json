@@ -1,0 +1,16 @@
+{
+  "slug": "finalize-squash-preview-status-1579",
+  "change_type": "fix",
+  "surface": "plate_core.release fast_forward_release_branches / format_fast_forward_failure_comment",
+  "summary": "Preview-mode fast-forward blocks explain that squash detection was skipped and suggest --apply; apply path sets blocked.squash_merged_status to suspected or not_suspected.",
+  "migration_impact": "None for consumers; finalize JSON/comment shape gains consistent squash_merged_status on apply.",
+  "migration_guidance": [],
+  "agent_notes": "Use squash_merged_status instead of inferring from squash_merged_suspected alone when building tooling on finalize output.",
+  "breaking": false,
+  "links": ["#1579"],
+  "verification": [
+    "tests/test_release.py::FinalizeAutomationTests::test_fast_forward_preview_squash_suspect_missing_ref_no_hard_reset",
+    "tests/test_release.py::FinalizeAutomationTests::test_fast_forward_squash_detected_includes_recovery",
+    "tests/test_release.py::FinalizeAutomationTests::test_fast_forward_apply_blocked_squash_merged_status_not_suspected"
+  ]
+}
