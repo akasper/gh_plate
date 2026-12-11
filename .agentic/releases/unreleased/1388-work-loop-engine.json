@@ -8,7 +8,7 @@
     "1. If a run used stage cancelled, set status cancelled and restore a real pipeline stage before advancing.",
     "2. After a budget-blocked start, call unblock_*_loop instead of editing runs.json to flip status to active."
   ],
-  "agent_notes": "Public next_stage() in feature_loop and bug_loop now raises InvalidStage for unknown stages instead of rewinding to the first stage. MCP cancel tools unchanged; unblock is library-only (scope). Legacy runs.json repair for stage cancelled/blocked and atomic locked writes to runs.json are deferred.",
+  "agent_notes": "Public next_stage() raises InvalidStage for unknown stages. Cancel leaves stage at the last pipeline position while status becomes cancelled (feed/PM should read status). CLI/MCP expose --unblock and plate_*_loop_unblock for budget-blocked runs. Legacy stage cancelled/blocked values are repaired on load; atomic locked runs.json writes deferred.",
   "breaking": false,
   "links": ["#1388", "#1383"],
   "verification": [

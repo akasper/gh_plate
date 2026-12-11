@@ -840,7 +840,7 @@ class TestPMCycle(unittest.TestCase):
             self.assertEqual(pm._assignments[0]["loop_stage"], "approved")
 
     def test_tick_delegated_loops_completes_when_done(self):
-        from plate_core.bug_loop import start_bug_loop, update_bug_loop
+        from plate_core.bug_loop import start_bug_loop
         from plate_core.pm import ProjectManager
 
         with tempfile.TemporaryDirectory() as tmp:

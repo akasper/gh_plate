@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .state_store import IllegalTransition
 from .work_loop_engine import (
     FEATURE_STAGES,
     InvalidRunStatus,
@@ -26,14 +27,18 @@ from .work_loop_engine import (
     RunNotActive,
     RunNotBlocked,
     TerminalRun,
+    WorkLoopError,
     advance_run_stage,
     apply_cancel_run,
     assert_run_active_for_advance,
     assert_run_mutable,
     find_run_in_store,
+    initial_run_status,
     next_stage as engine_next_stage,
+    repair_legacy_run,
     stage_names,
     stage_names_with_guard,
+    transition_run_status,
     unblock_run,
     validate_update_stage,
     validate_update_status,
@@ -152,6 +157,13 @@ def _load(base: Path | None = None) -> dict[str, Any]:
         data.setdefault("runs", [])
         if not isinstance(data["runs"], list):
             data["runs"] = []
+        dirty = False
+        for row in data["runs"]:
+            if isinstance(row, dict) and repair_legacy_run(row, FEATURE_STAGES):
+                dirty = True
+        if dirty:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         return data
     except (OSError, json.JSONDecodeError):
         return {"version": 1, "runs": []}
@@ -445,7 +457,7 @@ def start_feature_loop(
         feature_number=feature_number,
         feature_title=title,
         stage=stage,
-        status="blocked" if blocked else "active",
+        status=initial_run_status(blocked=blocked),
         pr_number=pr_number,
         branch=branch or (f"feature/{feature_number}-impl" if feature_number else None),
         risk=(risk or "medium").lower(),
@@ -604,7 +616,14 @@ def update_feature_loop(
             validate_update_status(status)
         except InvalidRunStatus as exc:
             return {"ok": False, "error": str(exc), "run": found}
-        found["status"] = status
+        if status == "blocked":
+            try:
+                if str(found.get("status") or "") != "blocked":
+                    transition_run_status(found, "block")
+            except (WorkLoopError, IllegalTransition) as exc:
+                return {"ok": False, "error": str(exc), "run": found}
+        else:
+            found["status"] = status
     if pr_number is not None:
         found["pr_number"] = pr_number
     if branch is not None:
@@ -889,13 +908,14 @@ def cancel_feature_loop(
         return {"ok": False, "error": f"run not found: {run_id}"}
     try:
         changed = apply_cancel_run(found)
-    except TerminalRun as exc:
+    except (TerminalRun, WorkLoopError, IllegalTransition) as exc:
         return {"ok": False, "error": str(exc), "run": found}
-    if changed:
-        found.setdefault("notes", []).append(note or "cancelled")
-        found.setdefault("history", []).append(
-            {"ts": _now(), "stage": found.get("stage"), "event": "cancelled"}
-        )
+    if not changed:
+        return {"ok": True, "run": found, "packet": stage_packet(found)}
+    found.setdefault("notes", []).append(note or "cancelled")
+    found.setdefault("history", []).append(
+        {"ts": _now(), "stage": found.get("stage"), "event": "cancelled"}
+    )
     found["updated_at"] = _now()
     _save(data, base_dir)
     return {"ok": True, "run": found, "packet": stage_packet(found)}

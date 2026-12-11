@@ -26,12 +26,16 @@ from plate_core.feature_loop import (
     unblock_feature_loop,
     update_feature_loop,
 )
+from plate_core import feature_loop as feature_loop_mod
 from plate_core.work_loop_engine import (
+    BUG_REQUIRED_STAGE_NAMES,
     BUG_STAGES,
+    FEATURE_REQUIRED_STAGE_NAMES,
     FEATURE_STAGES,
     InvalidStage,
     StageDef,
     next_stage,
+    repair_legacy_run,
     validate_stage_table,
 )
 
@@ -77,14 +81,32 @@ class TestStageTableValidation(unittest.TestCase):
             StageDef("done"),
         )
         with self.assertRaises(ValueError):
-            validate_stage_table(bad, table_name="bad")
+            validate_stage_table(
+                bad,
+                table_name="bad",
+                required_names=BUG_REQUIRED_STAGE_NAMES,
+            )
         bad_skip = (
             StageDef("plan"),
             StageDef("x", skip_if="typo_flag"),
             StageDef("done"),
         )
         with self.assertRaises(ValueError):
-            validate_stage_table(bad_skip, table_name="bad_skip")
+            validate_stage_table(
+                bad_skip,
+                table_name="bad_skip",
+                required_names=BUG_REQUIRED_STAGE_NAMES,
+            )
+        missing_gate = (
+            StageDef("plan"),
+            StageDef("done"),
+        )
+        with self.assertRaises(ValueError):
+            validate_stage_table(
+                missing_gate,
+                table_name="missing",
+                required_names=FEATURE_REQUIRED_STAGE_NAMES,
+            )
 
 
 class TestTerminalRuns(unittest.TestCase):
@@ -142,6 +164,41 @@ class TestTerminalRuns(unittest.TestCase):
         self.assertIn("terminal", out["error"].lower())
         self.assertEqual(out["run"]["status"], "done")
 
+    def test_cancel_unknown_status_returns_error_not_raise(self):
+        r = start_bug_loop(
+            bug_number=4,
+            bug_title="paused",
+            use_live_budget=False,
+            base_dir=self.base,
+            record_ledger=False,
+        )
+        rid = r["run"]["id"]
+        data_path = self.base / "runs.json"
+        data = json.loads(data_path.read_text(encoding="utf-8"))
+        data["runs"][0]["status"] = "paused"
+        data_path.write_text(json.dumps(data), encoding="utf-8")
+        out = cancel_bug_loop(rid, base_dir=self.base)
+        self.assertFalse(out["ok"])
+        self.assertIn("invalid run status", out["error"].lower())
+
+    def test_cancel_idempotent_skips_save(self):
+        r = start_feature_loop(
+            feature_number=31,
+            feature_title="nosave",
+            size="trivial",
+            risk="low",
+            needs_media_approval=False,
+            use_live_budget=False,
+            base_dir=self.base,
+            record_ledger=False,
+        )
+        rid = r["run"]["id"]
+        cancel_feature_loop(rid, base_dir=self.base)
+        with patch.object(feature_loop_mod, "_save") as mock_save:
+            again = cancel_feature_loop(rid, base_dir=self.base)
+            self.assertTrue(again["ok"])
+            mock_save.assert_not_called()
+
     def test_cancel_idempotent_when_already_cancelled(self):
         r = start_feature_loop(
             feature_number=3,
@@ -170,6 +227,25 @@ class TestUpdateGuards(unittest.TestCase):
 
     def tearDown(self):
         self._td.cleanup()
+
+    def test_update_cannot_step_past_babysit_gates(self):
+        r = start_bug_loop(
+            bug_number=12,
+            bug_title="gates",
+            risk="high",
+            labels=["need:human-review"],
+            pr_number=5,
+            use_live_budget=False,
+            base_dir=self.base,
+            record_ledger=False,
+        )
+        rid = r["run"]["id"]
+        self.assertEqual(r["run"]["stage"], "babysit")
+        self.assertTrue(r["run"]["requires_human"])
+        u1 = update_bug_loop(rid, stage="human_checkpoint", base_dir=self.base)
+        self.assertFalse(u1["ok"])
+        u2 = update_bug_loop(rid, stage="merge_eligible", base_dir=self.base)
+        self.assertFalse(u2["ok"])
 
     def test_update_cannot_skip_to_merge_eligible(self):
         r = start_feature_loop(
@@ -205,6 +281,52 @@ class TestUpdateGuards(unittest.TestCase):
         self.assertFalse(active["ok"])
         un = unblock_bug_loop(rid, base_dir=self.base)
         self.assertTrue(un["ok"])
+
+    def test_update_rewind_is_allowed(self):
+        r = start_feature_loop(
+            feature_number=13,
+            feature_title="rewind",
+            size="trivial",
+            risk="low",
+            needs_media_approval=False,
+            use_live_budget=False,
+            base_dir=self.base,
+            record_ledger=False,
+        )
+        rid = r["run"]["id"]
+        adv = advance_feature_loop(rid, skip_media=True, base_dir=self.base)
+        self.assertEqual(adv["to_stage"], "plan")
+        back = update_feature_loop(rid, stage="estimate_cost", base_dir=self.base)
+        self.assertTrue(back["ok"])
+
+
+class TestLegacyRepair(unittest.TestCase):
+    def test_repair_stage_cancelled_on_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            loop_dir = base / ".agentic" / "bug_loops"
+            loop_dir.mkdir(parents=True)
+            runs = {
+                "version": 1,
+                "runs": [
+                    {
+                        "id": "bugloop-legacy1",
+                        "bug_number": 1,
+                        "bug_title": "legacy",
+                        "stage": "cancelled",
+                        "status": "active",
+                        "history": [{"stage": "plan", "event": "started"}],
+                    }
+                ],
+            }
+            (loop_dir / "runs.json").write_text(json.dumps(runs), encoding="utf-8")
+            self.assertTrue(repair_legacy_run(runs["runs"][0], BUG_STAGES))
+            from plate_core import bug_loop
+
+            data = bug_loop._load(loop_dir)
+            run = data["runs"][0]
+            self.assertEqual(run["stage"], "plan")
+            self.assertEqual(run["status"], "cancelled")
 
 
 class TestBlockedUnblock(unittest.TestCase):
@@ -277,6 +399,8 @@ class TestCliCancelJson(unittest.TestCase):
                 record_ledger=False,
             )
             rid = r["run"]["id"]
+            old = os.getcwd()
+            self.addCleanup(os.chdir, old)
             os.chdir(root)
             out = io.StringIO()
             with redirect_stdout(out):
@@ -309,6 +433,8 @@ class TestCliCancelJson(unittest.TestCase):
                 adv = advance_bug_loop(rid, base_dir=loop_dir)
                 if adv.get("to_stage") == "done":
                     break
+            old = os.getcwd()
+            self.addCleanup(os.chdir, old)
             os.chdir(root)
             out = io.StringIO()
             with redirect_stdout(out):
@@ -317,6 +443,60 @@ class TestCliCancelJson(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertFalse(payload["ok"])
             self.assertIn("error", payload)
+
+    def test_bug_loop_unblock_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_dir = root / ".agentic" / "bug_loops"
+            loop_dir.mkdir(parents=True)
+            r = start_bug_loop(
+                bug_number=22,
+                bug_title="cli unblock",
+                size="large",
+                budget_remaining=1,
+                use_live_budget=False,
+                base_dir=loop_dir,
+                record_ledger=False,
+            )
+            rid = r["run"]["id"]
+            self.assertEqual(r["run"]["status"], "blocked")
+            old = os.getcwd()
+            self.addCleanup(os.chdir, old)
+            os.chdir(root)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["bug-loop", "--unblock", rid, "--json"])
+            payload = json.loads(out.getvalue().strip())
+            self.assertEqual(code, 0)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["run"]["status"], "active")
+
+    def test_feature_loop_unblock_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_dir = root / ".agentic" / "feature_loops"
+            loop_dir.mkdir(parents=True)
+            r = start_feature_loop(
+                feature_number=23,
+                feature_title="cli unblock",
+                size="large",
+                budget_remaining=1,
+                use_live_budget=False,
+                base_dir=loop_dir,
+                record_ledger=False,
+            )
+            rid = r["run"]["id"]
+            self.assertEqual(r["run"]["status"], "blocked")
+            old = os.getcwd()
+            self.addCleanup(os.chdir, old)
+            os.chdir(root)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["feature-loop", "--unblock", rid, "--json"])
+            payload = json.loads(out.getvalue().strip())
+            self.assertEqual(code, 0)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["run"]["status"], "active")
 
 
 class TestSharedEngine(unittest.TestCase):

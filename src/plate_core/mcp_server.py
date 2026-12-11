@@ -139,6 +139,7 @@ from .bug_loop import (
     list_bug_loops,
     run_bug_loop_tick,
     start_bug_loop,
+    unblock_bug_loop,
     update_bug_loop,
 )
 from .feature_loop import (
@@ -150,6 +151,7 @@ from .feature_loop import (
     list_feature_loops,
     run_feature_loop_tick,
     start_feature_loop,
+    unblock_feature_loop,
     update_feature_loop,
 )
 from .design_validation import (
@@ -1327,6 +1329,11 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
                 str(args.get("run_id") or args.get("id") or ""),
                 note=str(args.get("note") or ""),
             )
+        elif name == "plate_bug_loop_unblock":
+            payload = unblock_bug_loop(
+                str(args.get("run_id") or args.get("id") or ""),
+                note=str(args.get("note") or ""),
+            )
         elif name == "plate_bug_loop_update":
             payload = update_bug_loop(
                 str(args.get("run_id") or args.get("id") or ""),
@@ -1397,6 +1404,11 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
             payload = {"run": get_feature_loop(str(args.get("run_id") or args.get("id") or ""))}
         elif name == "plate_feature_loop_cancel":
             payload = cancel_feature_loop(
+                str(args.get("run_id") or args.get("id") or ""),
+                note=str(args.get("note") or ""),
+            )
+        elif name == "plate_feature_loop_unblock":
+            payload = unblock_feature_loop(
                 str(args.get("run_id") or args.get("id") or ""),
                 note=str(args.get("note") or ""),
             )
@@ -4079,6 +4091,19 @@ def run() -> None:
                                 },
                             },
                             {
+                                "name": "plate_bug_loop_unblock",
+                                "description": "Unblock a budget-blocked bug loop run (blocked→active) (#1388).",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "run_id": {"type": "string"},
+                                        "id": {"type": "string"},
+                                        "note": {"type": "string"},
+                                    },
+                                    "required": ["run_id"],
+                                },
+                            },
+                            {
                                 "name": "plate_bug_loop_update",
                                 "description": "Update bug loop fields (stage, pr, branch, checkpoint) (#638).",
                                 "inputSchema": {
@@ -4199,6 +4224,18 @@ def run() -> None:
                             {
                                 "name": "plate_feature_loop_cancel",
                                 "description": "Cancel a Feature loop run (#639).",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "run_id": {"type": "string"},
+                                        "note": {"type": "string"},
+                                    },
+                                    "required": ["run_id"],
+                                },
+                            },
+                            {
+                                "name": "plate_feature_loop_unblock",
+                                "description": "Unblock a budget-blocked Feature loop run (blocked→active) (#1388).",
                                 "inputSchema": {
                                     "type": "object",
                                     "properties": {

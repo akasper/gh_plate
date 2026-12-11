@@ -12,6 +12,21 @@ TERMINAL_STATUSES = frozenset({"done", "cancelled"})
 KNOWN_SKIP_FLAGS = frozenset({"skip_media", "skip_checkpoint"})
 KNOWN_STAGE_GUARDS = frozenset({"babysit_gates"})
 UPDATE_FORBIDDEN_STATUSES = frozenset({"active", "done", "cancelled"})
+LEGACY_STATUS_STAGE_NAMES = frozenset({"blocked", "cancelled"})
+
+FEATURE_REQUIRED_STAGE_NAMES = frozenset(
+    {
+        "estimate_cost",
+        "babysit",
+        "human_checkpoint",
+        "merge_eligible",
+        "media_capture",
+        "done",
+    }
+)
+BUG_REQUIRED_STAGE_NAMES = frozenset(
+    {"plan", "babysit", "human_checkpoint", "merge_eligible", "done"}
+)
 
 
 @dataclass(frozen=True)
@@ -55,6 +70,8 @@ RUN_STATUS_MACHINE = Machine(
     terminal=("done", "cancelled"),
     table=(
         ("active", "cancel", "cancelled"),
+        ("active", "block", "blocked"),
+        ("active", "complete", "done"),
         ("blocked", "cancel", "cancelled"),
         ("blocked", "unblock", "active"),
     ),
@@ -108,6 +125,7 @@ def validate_stage_table(
     stages: tuple[StageDef, ...],
     *,
     table_name: str,
+    required_names: frozenset[str],
 ) -> None:
     """Validate a linear stage pipeline table at import or in tests."""
     if not stages:
@@ -128,14 +146,9 @@ def validate_stage_table(
     names = [s.name for s in stages]
     if names[-1] != "done":
         raise ValueError(f"{table_name}: final stage must be 'done', got {names[-1]!r}")
-    if len(names) != len(set(names)):
-        raise ValueError(f"{table_name}: duplicate stage names")
-    for i in range(len(names) - 1):
-        if names[i] == "done":
-            raise ValueError(f"{table_name}: 'done' must be the only terminal stage")
-    # Linear reachability: each stage except done has exactly one forward index successor.
-    if len(names) < 2:
-        raise ValueError(f"{table_name}: need at least estimate/plan and done")
+    missing = required_names - set(names)
+    if missing:
+        raise ValueError(f"{table_name}: missing required stage(s) {sorted(missing)!r}")
 
 
 def stage_names(stages: tuple[StageDef, ...]) -> tuple[str, ...]:
@@ -183,12 +196,52 @@ def validate_update_stage(
     if new_stage == current:
         return
     names = stage_names(stages)
-    idx = names.index(current)
-    if idx + 1 < len(names) and names[idx + 1] == new_stage:
+    idx_cur = names.index(current)
+    idx_new = names.index(new_stage)
+    if idx_new < idx_cur:
         return
     raise InvalidStageTransition(
-        f"stage update must be current or the next linear stage, not {current!r} -> {new_stage!r}"
+        f"forward stage moves must use advance, not update ({current!r} -> {new_stage!r})"
     )
+
+
+def repair_legacy_run(run: dict[str, Any], stages: tuple[StageDef, ...]) -> bool:
+    """Map legacy status values stored in ``stage`` to a valid pipeline stage."""
+    stage = str(run.get("stage") or "")
+    if stage not in LEGACY_STATUS_STAGE_NAMES:
+        return False
+    valid = set(stage_names(stages))
+    fallback = stage_names(stages)[0]
+    recovered = fallback
+    for entry in reversed(run.get("history") or []):
+        cand = str(entry.get("stage") or "")
+        if cand in valid and cand not in LEGACY_STATUS_STAGE_NAMES:
+            recovered = cand
+            break
+    if stage == "cancelled":
+        run["status"] = "cancelled"
+    elif stage == "blocked" and str(run.get("status") or "") not in TERMINAL_STATUSES:
+        run["status"] = run.get("status") or "blocked"
+    run["stage"] = recovered
+    run.setdefault("notes", []).append(
+        f"repaired legacy stage {stage!r} -> {recovered!r}"
+    )
+    return True
+
+
+def initial_run_status(*, blocked: bool) -> str:
+    if blocked:
+        return RUN_STATUS_MACHINE.next("active", "block")
+    return "active"
+
+
+def transition_run_status(run: dict[str, Any], event: str) -> str:
+    st = str(run.get("status") or "active")
+    if st not in RUN_STATUS_MACHINE.states:
+        raise InvalidRunStatus(st)
+    new_st = RUN_STATUS_MACHINE.next(st, event)
+    run["status"] = new_st
+    return new_st
 
 
 def assert_run_mutable(run: dict[str, Any]) -> None:
@@ -211,6 +264,8 @@ def apply_cancel_run(run: dict[str, Any]) -> bool:
         return False
     if st == "done":
         raise TerminalRun(rid, st)
+    if st not in RUN_STATUS_MACHINE.states:
+        raise InvalidRunStatus(st)
     run["status"] = RUN_STATUS_MACHINE.next(st, "cancel")
     return True
 
@@ -262,12 +317,15 @@ def advance_run_stage(
     stages: tuple[StageDef, ...],
     next_stage_name: str,
 ) -> None:
-    """Apply a stage transition and set status done when entering terminal stage."""
+    """Apply a forward stage transition; run must be active."""
+    assert_run_active_for_advance(run)
     validate_stage(next_stage_name, stages)
     run["stage"] = next_stage_name
     if next_stage_name == "done":
-        run["status"] = "done"
+        transition_run_status(run, "complete")
 
 
-validate_stage_table(FEATURE_STAGES, table_name="FEATURE_STAGES")
-validate_stage_table(BUG_STAGES, table_name="BUG_STAGES")
+validate_stage_table(
+    FEATURE_STAGES, table_name="FEATURE_STAGES", required_names=FEATURE_REQUIRED_STAGE_NAMES
+)
+validate_stage_table(BUG_STAGES, table_name="BUG_STAGES", required_names=BUG_REQUIRED_STAGE_NAMES)
