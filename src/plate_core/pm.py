@@ -175,6 +175,8 @@ PM_ASSIGNMENT_MACHINE = Machine(
         ("delegated", "block", "blocked"),
         ("blocked", "unblock", "proposed"),
         ("delegated", "complete", "done"),
+        ("blocked", "complete", "done"),
+        ("proposed", "complete", "done"),
         *[(s, "cancel", "cancelled") for s in ("proposed", "delegated", "blocked")],
     ),
 )
@@ -933,20 +935,18 @@ class ProjectManager:
         # Heal pre-#890 queue rows blocked solely for risk=off → proposed (#889/#660)
         changed = False
         for r in out:
-            if quarantine_unknown_pm_assignment_status(r):
-                changed = True
             if migrate_legacy_risk_off_blocked_assignment(r):
+                changed = True
+            if quarantine_unknown_pm_assignment_status(r):
                 changed = True
         if changed:
             try:
-                path.write_text(
-                    json.dumps(
-                        {"updated_at": _now(), "assignments": out},
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
+                def _queue_factory() -> dict[str, Any]:
+                    return {"updated_at": _now(), "assignments": []}
+
+                with locked_json(path, missing_factory=_queue_factory) as data:
+                    data["updated_at"] = _now()
+                    data["assignments"] = out
             except Exception:
                 pass
         return out
@@ -1460,7 +1460,6 @@ class ProjectManager:
             ).lower()
             if not rid or kind not in ("feature", "bug", "artifact"):
                 continue
-            n += 1
 
             # #632 artifact proposals: sync decide status; complete on terminal outcomes
             if kind == "artifact":
@@ -1505,17 +1504,30 @@ class ProjectManager:
                     event = "complete" if stage == "approved" else "cancel"
                     try:
                         pm_assignment_event(asg, event)
-                    except IllegalTransition:
-                        pass
-                    else:
-                        asg.setdefault("packet", {})["completion_note"] = (
-                            f"artifact {rid} → {stage}"
+                    except IllegalTransition as exc:
+                        results.append(
+                            {
+                                "assignment_id": asg.get("assignment_id"),
+                                "loop_run_id": rid,
+                                "loop_kind": kind,
+                                "ok": False,
+                                "illegal_transition": True,
+                                "event": event,
+                                "error": str(exc),
+                                "stage": stage,
+                                "dry_run": dry_run,
+                            }
                         )
-                        completed = True
-                        changed = True
+                        continue
+                    asg.setdefault("packet", {})["completion_note"] = (
+                        f"artifact {rid} → {stage}"
+                    )
+                    completed = True
+                    changed = True
                 else:
                     asg["updated_at"] = _now()
                     changed = True
+                n += 1
                 results.append(
                     {
                         "assignment_id": asg.get("assignment_id"),
@@ -1583,14 +1595,27 @@ class ProjectManager:
             ):
                 try:
                     pm_assignment_event(asg, "complete")
-                except IllegalTransition:
-                    pass
-                else:
-                    asg.setdefault("packet", {})["completion_note"] = (
-                        f"loop {kind} {rid} reached done"
+                except IllegalTransition as exc:
+                    results.append(
+                        {
+                            "assignment_id": asg.get("assignment_id"),
+                            "loop_run_id": rid,
+                            "loop_kind": kind,
+                            "ok": False,
+                            "illegal_transition": True,
+                            "event": "complete",
+                            "error": str(exc),
+                            "stage": stage,
+                            "run_status": run_status,
+                            "dry_run": dry_run,
+                        }
                     )
-                    completed = True
-                    changed = True
+                    continue
+                asg.setdefault("packet", {})["completion_note"] = (
+                    f"loop {kind} {rid} reached done"
+                )
+                completed = True
+                changed = True
             elif tick.get("advance") and (tick.get("advance") or {}).get("advanced"):
                 changed = True
                 asg["updated_at"] = _now()
@@ -1612,6 +1637,7 @@ class ProjectManager:
             }
             if tick.get("error"):
                 row["error"] = tick.get("error")
+            n += 1
             results.append(row)
 
         if changed:
@@ -2028,7 +2054,17 @@ class ProjectManager:
                     # stays proposed until approve. Matches AGENTS.md: off disables engine
                     # autopilot, not human/agent explicit Feature/Bug work (#654/#660).
                     if needs_cp or risk_off or asg.get("packet", {}).get("auto_delegate") is False:
-                        asg["status"] = "proposed"
+                        try:
+                            cur = normalize_pm_assignment_status(
+                                str(asg.get("status") or "proposed")
+                            )
+                        except IllegalTransition:
+                            cur = PM_ASSIGNMENT_MACHINE.initial
+                        if cur == "blocked":
+                            pm_assignment_event(asg, "unblock")
+                        else:
+                            asg["status"] = PM_ASSIGNMENT_MACHINE.initial
+                            asg["updated_at"] = _now()
                         asg.setdefault("packet", {})["auto_delegate"] = False if risk_off else asg.get(
                             "packet", {}
                         ).get("auto_delegate", not needs_cp)

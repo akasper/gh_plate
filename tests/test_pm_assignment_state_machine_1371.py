@@ -83,16 +83,17 @@ class TestPmCompleteAssignment1371(unittest.TestCase):
         self.assertFalse(out["ok"])
         self.assertTrue(out.get("illegal_transition"))
 
-    def test_proposed_cannot_complete_without_delegation(self):
-        asg = assign_work(
-            {"id": "1", "title": "Work", "type": "feature"},
-            budget_remaining=50_000,
-        )
-        self.pm._assignments = [asg]
-        out = self.pm.complete_assignment(asg["assignment_id"], status="done")
-        self.assertFalse(out["ok"])
-        self.assertTrue(out.get("illegal_transition"))
-        self.assertEqual(asg["status"], "proposed")
+    def test_proposed_and_blocked_manual_complete_to_done(self):
+        for status in ("proposed", "blocked"):
+            asg = assign_work(
+                {"id": f"1-{status}", "title": "Work", "type": "feature"},
+                budget_remaining=50_000,
+            )
+            asg["status"] = status
+            self.pm._assignments = [asg]
+            out = self.pm.complete_assignment(asg["assignment_id"], status="done")
+            self.assertTrue(out["ok"], status)
+            self.assertEqual(asg["status"], "done")
 
     def test_delegated_can_complete_to_done(self):
         asg = _asg("delegated")
@@ -169,3 +170,110 @@ class TestPmAssignmentHelpers1371(unittest.TestCase):
     def test_complete_status_map_covers_machine_events(self):
         self.assertEqual(PM_COMPLETE_STATUS_TO_EVENT["done"], "complete")
         self.assertEqual(PM_COMPLETE_STATUS_TO_EVENT["proposed"], "unblock")
+
+
+class TestPmTickBlockedComplete1371(unittest.TestCase):
+    def test_blocked_assignment_completes_when_loop_done(self):
+        from plate_core.bug_loop import start_bug_loop, update_bug_loop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pm_dir = Path(tmp) / "pm"
+            bdir = Path(tmp) / "bugs"
+            started = start_bug_loop(
+                bug_number=9,
+                bug_title="blocked but done",
+                risk="low",
+                use_live_budget=False,
+                base_dir=bdir,
+                record_ledger=False,
+            )
+            rid = started["run"]["id"]
+            update_bug_loop(rid, stage="done", status="done", base_dir=bdir)
+            pm = ProjectManager(
+                repo=None,
+                state_dir=pm_dir,
+                bug_loop_base_dir=bdir,
+                dispatch_fleet=False,
+                dispatch_loops=False,
+            )
+            pm._assignments = [
+                {
+                    "assignment_id": "asg-blocked-done",
+                    "work_id": "9",
+                    "work_title": "blocked but done",
+                    "work_type": "bugfix",
+                    "status": "blocked",
+                    "loop_run_id": rid,
+                    "loop_kind": "bug",
+                    "packet": {"block_reason": "dispatch_failed"},
+                }
+            ]
+            ticks = pm.tick_delegated_loops(dry_run=False, complete_when_done=True)
+            self.assertEqual(len(ticks), 1)
+            self.assertTrue(ticks[0].get("completed_assignment"))
+            self.assertNotIn(ticks[0], [{}])
+            self.assertTrue(ticks[0]["ok"])
+            self.assertEqual(pm._assignments[0]["status"], "done")
+
+    def test_illegal_tick_transition_does_not_consume_limit_slot(self):
+        from plate_core.bug_loop import start_bug_loop, update_bug_loop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pm_dir = Path(tmp) / "pm"
+            bdir = Path(tmp) / "bugs"
+            loops = []
+            for num, title in ((1, "a"), (2, "b")):
+                started = start_bug_loop(
+                    bug_number=num,
+                    bug_title=title,
+                    risk="low",
+                    use_live_budget=False,
+                    base_dir=bdir,
+                    record_ledger=False,
+                )
+                rid = started["run"]["id"]
+                update_bug_loop(rid, stage="done", status="done", base_dir=bdir)
+                loops.append(rid)
+            pm = ProjectManager(
+                repo=None,
+                state_dir=pm_dir,
+                bug_loop_base_dir=bdir,
+                dispatch_fleet=False,
+                dispatch_loops=False,
+            )
+            pm._assignments = [
+                {
+                    "assignment_id": "asg-blocked-fail",
+                    "status": "blocked",
+                    "loop_run_id": loops[0],
+                    "loop_kind": "bug",
+                    "packet": {},
+                },
+                {
+                    "assignment_id": "asg-blocked-ok",
+                    "status": "blocked",
+                    "loop_run_id": loops[1],
+                    "loop_kind": "bug",
+                    "packet": {},
+                },
+            ]
+            real_event = pm_assignment_event
+
+            def flaky_complete(asg, event, **kwargs):
+                if (
+                    event == "complete"
+                    and asg.get("assignment_id") == "asg-blocked-fail"
+                ):
+                    raise IllegalTransition("pm_assignment: forced test failure")
+                return real_event(asg, event, **kwargs)
+
+            with patch("plate_core.pm.pm_assignment_event", side_effect=flaky_complete):
+                ticks = pm.tick_delegated_loops(
+                    dry_run=False, complete_when_done=True, limit=1
+                )
+            self.assertEqual(len(ticks), 2)
+            self.assertTrue(ticks[0].get("illegal_transition"))
+            self.assertEqual(ticks[0]["assignment_id"], "asg-blocked-fail")
+            self.assertTrue(ticks[1].get("completed_assignment"))
+            self.assertEqual(ticks[1]["assignment_id"], "asg-blocked-ok")
+            self.assertEqual(pm._assignments[1]["status"], "done")

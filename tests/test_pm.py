@@ -353,8 +353,6 @@ class TestPMCycle(unittest.TestCase):
             ):
                 rep = pm.run_cycle(dry_run=True)
             aid = rep["assignments"][0]["assignment_id"]
-            run_out = pm.complete_assignment(aid, status="run", note="go")
-            self.assertTrue(run_out.get("ok"), run_out)
             out = pm.complete_assignment(aid, status="done", note="shipped")
             self.assertTrue(out["ok"])
             self.assertEqual(out["assignment"]["status"], "done")
