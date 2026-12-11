@@ -7,10 +7,12 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 from plate_core.scheduled_ops import (
     RUNS_FILE,
     complete_op_run,
+    renew_op_run_lease,
     estimate_op_cost,
     get_op,
     last_runs,
@@ -507,6 +509,23 @@ class TestScheduledOpsSurfaceShadowAck881(unittest.TestCase):
         self.assertIn("shadow_ack=args.get(\"shadow_ack\")", src)
 
 
+def _mp_second_live_start(base_str: str, q: Any) -> None:
+    from plate_core.scheduled_ops import run_scheduled_op as _run
+
+    out = _run(
+        "scheduled-refactor",
+        dry_run=False,
+        risk_tolerance="medium",
+        approved=True,
+        base_dir=Path(base_str),
+        record_ledger=False,
+        budget_remaining=100_000,
+        use_live_budget=False,
+        dispatch_fleet=False,
+    )
+    q.put(bool(out.get("ok")))
+
+
 def _write_runs_store(base: Path, runs: list[dict], last_run_by_op: dict | None = None) -> Path:
     base.mkdir(parents=True, exist_ok=True)
     path = base / RUNS_FILE
@@ -563,19 +582,20 @@ class TestScheduledOpStateMachine1377(unittest.TestCase):
         )
         self.assertFalse(blocked["ok"])
         blocked_id = blocked["run"]["id"]
-        ok = run_scheduled_op(
+        second = run_scheduled_op(
             "deploy-production",
-            dry_run=True,
+            dry_run=False,
             risk_tolerance="high",
-            approved=True,
+            approved=False,
             base_dir=self.base,
             record_ledger=False,
             use_live_budget=False,
+            dispatch_fleet=False,
         )
-        self.assertTrue(ok["ok"], ok)
+        self.assertFalse(second["ok"])
         by_id = {r["id"]: r for r in list_op_runs(base_dir=self.base, limit=20)}
         self.assertEqual(by_id[blocked_id]["status"], "superseded")
-        self.assertEqual(by_id[ok["run"]["id"]]["status"], "done")
+        self.assertEqual(by_id[second["run"]["id"]]["status"], "blocked")
 
     def test_complete_rejects_unknown_and_terminal(self):
         preview = run_scheduled_op(
@@ -590,9 +610,9 @@ class TestScheduledOpStateMachine1377(unittest.TestCase):
         bad = complete_op_run(run_id, status="ok", base_dir=self.base)
         self.assertFalse(bad["ok"])
         self.assertIn("unknown", bad["error"])
-        terminal = complete_op_run(run_id, status="done", base_dir=self.base)
-        self.assertFalse(terminal["ok"])
-        self.assertIn("terminal", terminal["error"])
+        again = complete_op_run(run_id, status="done", base_dir=self.base)
+        self.assertTrue(again["ok"])
+        self.assertTrue(again.get("already"))
 
     def test_second_live_start_of_same_op_refused_while_lease_held(self):
         first = run_scheduled_op(
@@ -739,6 +759,200 @@ class TestScheduledOpStateMachine1377(unittest.TestCase):
         self.assertEqual(
             last_runs(self.base)["implement-epic-slice"]["status"], "cancelled"
         )
+
+    def test_legacy_running_without_lease_is_reaped(self):
+        past = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        _write_runs_store(
+            self.base,
+            [
+                {
+                    "id": "sop-legacy",
+                    "op_id": "scheduled-refactor",
+                    "status": "running",
+                    "dry_run": False,
+                    "created_at": past,
+                    "updated_at": past,
+                    "notes": [],
+                    "metadata": {},
+                    "packet": {},
+                }
+            ],
+        )
+        rows = list_op_runs(base_dir=self.base)
+        self.assertEqual(rows[0]["status"], "failed")
+        self.assertEqual(last_runs(self.base)["scheduled-refactor"]["status"], "failed")
+
+    def test_unparsable_and_naive_lease_do_not_break_store(self):
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime(
+            "%Y-%m-%dT%H:%M:%S"
+        )
+        _write_runs_store(
+            self.base,
+            [
+                {
+                    "id": "sop-bad",
+                    "op_id": "scheduled-refactor",
+                    "status": "running",
+                    "dry_run": False,
+                    "lease_until": "soon",
+                    "created_at": past,
+                    "updated_at": past,
+                    "notes": [],
+                    "metadata": {},
+                    "packet": {},
+                },
+                {
+                    "id": "sop-naive",
+                    "op_id": "review-discussions",
+                    "status": "running",
+                    "dry_run": False,
+                    "lease_until": past,
+                    "created_at": past,
+                    "updated_at": past,
+                    "notes": [],
+                    "metadata": {},
+                    "packet": {},
+                },
+            ],
+        )
+        rows = {r["id"]: r for r in list_op_runs(base_dir=self.base, limit=10)}
+        self.assertEqual(rows["sop-bad"]["status"], "failed")
+        self.assertEqual(rows["sop-naive"]["status"], "failed")
+        self.assertTrue(ops_feed_items(limit=5, base_dir=self.base) == [])
+
+    def test_renew_op_run_lease_extends_active_run(self):
+        live = run_scheduled_op(
+            "scheduled-refactor",
+            dry_run=False,
+            risk_tolerance="medium",
+            approved=True,
+            base_dir=self.base,
+            record_ledger=False,
+            budget_remaining=100_000,
+            use_live_budget=False,
+            dispatch_fleet=False,
+        )
+        self.assertTrue(live["ok"], live)
+        rid = live["run"]["id"]
+        before = live["run"]["lease_until"]
+        renewed = renew_op_run_lease(rid, extend_sec=7200, base_dir=self.base)
+        self.assertTrue(renewed["ok"], renewed)
+        self.assertNotEqual(renewed.get("lease_until"), before)
+
+    def test_late_complete_after_lease_expiry_records_note(self):
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        _write_runs_store(
+            self.base,
+            [
+                {
+                    "id": "sop-late",
+                    "op_id": "scheduled-refactor",
+                    "status": "failed",
+                    "dry_run": False,
+                    "lease_until": past,
+                    "created_at": past,
+                    "updated_at": past,
+                    "completed_at": past,
+                    "notes": ["lease expired"],
+                    "metadata": {},
+                    "packet": {},
+                }
+            ],
+        )
+        late = complete_op_run(
+            "sop-late", status="done", note="finished anyway", base_dir=self.base
+        )
+        self.assertFalse(late["ok"])
+        self.assertTrue(late.get("late_completion_recorded"))
+        self.assertIn("lease expired", late["error"])
+        notes = late["run"]["notes"]
+        self.assertTrue(any("finished anyway" in n for n in notes))
+
+    def test_dry_run_does_not_supersede_blocked_attempt(self):
+        blocked = run_scheduled_op(
+            "deploy-production",
+            dry_run=False,
+            risk_tolerance="high",
+            approved=False,
+            base_dir=self.base,
+            record_ledger=False,
+            use_live_budget=False,
+            dispatch_fleet=False,
+        )
+        self.assertFalse(blocked["ok"])
+        blocked_id = blocked["run"]["id"]
+        dry = run_scheduled_op(
+            "deploy-production",
+            dry_run=True,
+            risk_tolerance="high",
+            approved=True,
+            base_dir=self.base,
+            record_ledger=False,
+            use_live_budget=False,
+        )
+        self.assertTrue(dry["ok"], dry)
+        by_id = {r["id"]: r for r in list_op_runs(base_dir=self.base, limit=10)}
+        self.assertEqual(by_id[blocked_id]["status"], "blocked")
+
+    def test_list_op_runs_read_does_not_create_missing_store(self):
+        missing = self.base / "no-store"
+        list_op_runs(base_dir=missing, limit=5)
+        self.assertFalse((missing / RUNS_FILE).exists())
+
+    def test_list_op_runs_newest_first(self):
+        _write_runs_store(
+            self.base,
+            [
+                {
+                    "id": "sop-old",
+                    "op_id": "scheduled-refactor",
+                    "status": "superseded",
+                    "dry_run": True,
+                    "created_at": "2020-01-01T00:00:00+00:00",
+                    "updated_at": "2020-01-01T00:00:00+00:00",
+                    "notes": [],
+                    "metadata": {},
+                    "packet": {},
+                },
+                {
+                    "id": "sop-new",
+                    "op_id": "scheduled-refactor",
+                    "status": "done",
+                    "dry_run": True,
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "updated_at": "2026-01-01T00:00:00+00:00",
+                    "notes": [],
+                    "metadata": {},
+                    "packet": {},
+                },
+            ],
+        )
+        rows = list_op_runs(base_dir=self.base, limit=1)
+        self.assertEqual(rows[0]["id"], "sop-new")
+
+    def test_multiprocess_second_live_start_refused(self):
+        import multiprocessing as mp
+
+        start = run_scheduled_op(
+            "scheduled-refactor",
+            dry_run=False,
+            risk_tolerance="medium",
+            approved=True,
+            base_dir=self.base,
+            record_ledger=False,
+            budget_remaining=100_000,
+            use_live_budget=False,
+            dispatch_fleet=False,
+        )
+        self.assertTrue(start["ok"], start)
+
+        ctx = mp.get_context("spawn")
+        q: mp.Queue = ctx.Queue()
+        proc = ctx.Process(target=_mp_second_live_start, args=(str(self.base), q))
+        proc.start()
+        proc.join(timeout=120)
+        self.assertEqual(proc.exitcode, 0)
+        self.assertFalse(q.get_nowait())
 
 
 if __name__ == "__main__":
