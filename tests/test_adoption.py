@@ -8,14 +8,22 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from plate_core.adoption import (
+    ADOPTION_SESSION_MACHINE,
+    FIRST_QA_SEED_MACHINE,
+    SESSION_STATES_DOC,
+    FIRST_QA_STATES_DOC,
+    adoption_session_transition,
     adoption_session_status,
     assess_adoption_readiness,
     complete_adoption_session,
+    derive_adoption_readiness_phase,
     first_qa_seed_status,
+    first_qa_seed_transition,
     plan_first_qa_seed,
     start_adoption_session,
     write_first_qa_seed_marker,
 )
+from plate_core.state_store import IllegalTransition
 from plate_core.cli import cmd_adopt
 from plate_core.self_migrate import verify_self_migrate
 from plate_core.what_next import recommend_what_next
@@ -493,6 +501,207 @@ class AdoptionGuideRegressionTests(unittest.TestCase):
                     "self_migrate_verify",
                 ),
             )
+
+
+class TestAdoptionStateMachine1396(unittest.TestCase):
+    def test_documented_states_match_machines(self):
+        self.assertEqual(
+            set(SESSION_STATES_DOC.split(" | ")),
+            set(ADOPTION_SESSION_MACHINE.states),
+        )
+        self.assertEqual(
+            set(FIRST_QA_STATES_DOC.split(" | ")),
+            set(FIRST_QA_SEED_MACHINE.states),
+        )
+
+    def test_session_legal_transitions(self):
+        self.assertEqual(adoption_session_transition("absent", "start"), "active")
+        self.assertEqual(
+            adoption_session_transition("active", "force_start"), "active"
+        )
+        self.assertEqual(adoption_session_transition("active", "complete"), "completed")
+
+    def test_session_illegal_transitions(self):
+        with self.assertRaises(IllegalTransition):
+            adoption_session_transition("absent", "complete")
+        with self.assertRaises(IllegalTransition):
+            adoption_session_transition("completed", "complete")
+        with self.assertRaises(IllegalTransition):
+            adoption_session_transition("completed", "start")
+
+    def test_first_qa_legal_transitions(self):
+        self.assertEqual(first_qa_seed_transition("unseeded", "seed"), "seeded")
+        self.assertEqual(
+            first_qa_seed_transition("marker_unreadable", "seed"), "seeded"
+        )
+
+    def test_first_qa_illegal_transitions(self):
+        with self.assertRaises(IllegalTransition):
+            first_qa_seed_transition("seeded", "seed")
+
+    def test_seeded_requires_explicit_flag(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / ".agentic" / "adoption" / "first_qa_seed.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text(
+                json.dumps(
+                    {
+                        "seeded": False,
+                        "titles": ["a", "b", "c", "d"],
+                        "count": 4,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            status = first_qa_seed_status(root)
+        self.assertFalse(status["seeded"])
+        self.assertEqual(status["state"], "unseeded")
+        self.assertTrue(status.get("suspected_seeded"))
+
+    def test_titles_only_marker_not_seeded(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / ".agentic" / "adoption" / "first_qa_seed.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text(
+                json.dumps({"titles": ["q1", "q2", "q3"], "count": 3}),
+                encoding="utf-8",
+            )
+            status = first_qa_seed_status(root)
+        self.assertFalse(status["seeded"])
+        self.assertTrue(status.get("suspected_seeded"))
+
+    def test_first_qa_marker_unreadable(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / ".agentic" / "adoption" / "first_qa_seed.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("{not json", encoding="utf-8")
+            status = first_qa_seed_status(root)
+        self.assertEqual(status["state"], "marker_unreadable")
+        self.assertEqual(status["error"], "marker_unreadable")
+
+    def test_apply_runner_failure_no_marker(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def bad_runner(_plan):
+                return {"ok": False, "error": "github failed"}
+
+            report = plan_first_qa_seed(root, apply=True, runner=bad_runner)
+            status = first_qa_seed_status(root)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["error"], "runner_failed")
+        self.assertFalse(status["seeded"])
+
+    def test_double_start_already_active(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start_adoption_session(root, now_iso="2026-01-01T00:00:00+00:00")
+            again = start_adoption_session(root)
+        self.assertTrue(again.get("already_active"))
+        self.assertEqual(again.get("session_state"), "active")
+
+    def test_double_complete_already_completed(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start_adoption_session(root, now_iso="2026-01-01T00:00:00+00:00")
+            complete_adoption_session(root, now_iso="2026-01-01T00:10:00+00:00")
+            again = complete_adoption_session(root)
+        self.assertTrue(again.get("already_completed"))
+        self.assertEqual(again.get("session_state"), "completed")
+
+    def test_complete_requires_active_session(self):
+        with TemporaryDirectory() as tmp:
+            done = complete_adoption_session(tmp)
+        self.assertEqual(done["error"], "no_session")
+
+    def test_complete_core_not_ready_gate(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start_adoption_session(root, now_iso="2026-01-01T00:00:00+00:00")
+            done = complete_adoption_session(
+                root,
+                now_iso="2026-01-01T00:05:00+00:00",
+                require_core_ready=True,
+            )
+            status = adoption_session_status(root)
+        self.assertFalse(done["ok"])
+        self.assertEqual(done["error"], "core_not_ready")
+        self.assertEqual(done.get("session_state"), "active")
+        self.assertTrue(status["active"])
+
+    def test_completed_restart_requires_force(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start_adoption_session(root, now_iso="2026-01-01T00:00:00+00:00")
+            complete_adoption_session(root, now_iso="2026-01-01T00:05:00+00:00")
+            blocked = start_adoption_session(root)
+            restarted = start_adoption_session(
+                root, force=True, now_iso="2026-01-02T00:00:00+00:00"
+            )
+        self.assertEqual(blocked["error"], "session_completed_restart_requires_force")
+        self.assertTrue(restarted["started"])
+        self.assertEqual(restarted["session_state"], "active")
+
+    def test_force_restart_preserves_history(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start_adoption_session(root, now_iso="2026-01-01T00:00:00+00:00")
+            complete_adoption_session(root, now_iso="2026-01-01T00:05:00+00:00")
+            restarted = start_adoption_session(
+                root, force=True, now_iso="2026-01-02T00:00:00+00:00"
+            )
+            session = json.loads(
+                (root / ".agentic" / "adoption" / "session.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        self.assertTrue(restarted["started"])
+        history = session.get("start_history") or []
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["started_at"], "2026-01-01T00:00:00+00:00")
+        self.assertEqual(history[0]["finished_at"], "2026-01-01T00:05:00+00:00")
+
+    def test_session_marker_unreadable_start(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / ".agentic" / "adoption" / "session.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("{bad", encoding="utf-8")
+            blocked = start_adoption_session(root)
+            fixed = start_adoption_session(
+                root, force=True, now_iso="2026-01-01T00:00:00+00:00"
+            )
+        self.assertEqual(blocked["error"], "marker_unreadable")
+        self.assertTrue(fixed["started"])
+
+    def test_derive_readiness_phase(self):
+        self.assertEqual(
+            derive_adoption_readiness_phase(
+                plate_ok=False, core_ready=False, first_qa_seeded=False
+            ),
+            "missing_plate",
+        )
+        self.assertEqual(
+            derive_adoption_readiness_phase(
+                plate_ok=True, core_ready=False, first_qa_seeded=False
+            ),
+            "core_incomplete",
+        )
+        self.assertEqual(
+            derive_adoption_readiness_phase(
+                plate_ok=True, core_ready=True, first_qa_seeded=False
+            ),
+            "core_ready_unseeded",
+        )
+        self.assertEqual(
+            derive_adoption_readiness_phase(
+                plate_ok=True, core_ready=True, first_qa_seeded=True
+            ),
+            "core_ready_seeded",
+        )
 
 
 if __name__ == "__main__":

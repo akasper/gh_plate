@@ -1,0 +1,9 @@
+{
+  "change_type": "feature",
+  "summary": "Explicit adoption session and first-Q&A seed state machines (#1396): centralized transitions, structured errors (already_active, core_not_ready, runner_failed, marker_unreadable), atomic marker writes, explicit seeded flag without title heuristics.",
+  "verification": [
+    "env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN python3 -m tests",
+    "tests/test_adoption.py TestAdoptionStateMachine1396"
+  ],
+  "related_issues": ["#1396", "#1383"]
+}

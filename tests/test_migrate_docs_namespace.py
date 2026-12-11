@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 from plate_core.migrate_docs_namespace import (
     _is_plate_readme,
@@ -800,10 +803,14 @@ class TestModuleEntrypoint(unittest.TestCase):
     
     def test_module_entrypoint_help(self):
         """Test that python -m plate_core.cli migrate-docs-namespace --help works."""
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(_REPO_ROOT / "src")
         result = subprocess.run(
             [sys.executable, "-m", "plate_core.cli", "migrate-docs-namespace", "--help"],
             capture_output=True,
             text=True,
+            cwd=_REPO_ROOT,
+            env=env,
         )
         self.assertEqual(result.returncode, 0, "Should exit with 0 for --help")
         self.assertIn("migrate-docs-namespace", result.stdout, "Should show command help")
