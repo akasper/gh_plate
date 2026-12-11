@@ -1,8 +1,9 @@
 {
   "change_type": "feature",
-  "summary": "Explicit adoption session and first-Q&A seed state machines (#1396): centralized transitions, structured errors (already_active, core_not_ready, runner_failed, marker_unreadable), atomic marker writes, explicit seeded flag without title heuristics.",
+  "summary": "Explicit adoption session and first-Q&A seed state machines (#1396): file_lock + unique-temp atomic marker writes, centralized transitions, structured errors (already_active, core_not_ready, runner_failed, marker_unreadable, suspected_seeded_requires_force), explicit seeded flag without title heuristics.",
+  "migration_impact": "Non-force start after a completed session returns exit 1 (session_completed_restart_requires_force). Corrupt session.json refuses non-force start (marker_unreadable). Re-complete with an explicit timestamp on an already-completed session returns illegal_transition. Session complete without started_at returns no_session. Apply with suspected_seeded offline marker requires --force.",
   "verification": [
-    "env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN python3 -m tests",
+    "env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN GH_CONFIG_DIR=$(mktemp -d) GIT_TERMINAL_PROMPT=0 python3 -m tests",
     "tests/test_adoption.py TestAdoptionStateMachine1396"
   ],
   "related_issues": ["#1396", "#1383"]

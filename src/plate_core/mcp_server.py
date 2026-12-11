@@ -418,6 +418,7 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
             payload = plan_first_qa_seed(
                 args.get("repo_root") or ".",
                 apply=bool(args.get("apply", False)),
+                force=bool(args.get("force", False)),
                 runner=None,
             )
         elif name == "plate_adoption_session":

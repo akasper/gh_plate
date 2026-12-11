@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import multiprocessing as mp
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from plate_core.adoption import (
     ADOPTION_SESSION_MACHINE,
@@ -23,10 +26,28 @@ from plate_core.adoption import (
     start_adoption_session,
     write_first_qa_seed_marker,
 )
+from plate_core.adoption import _load_session_marker_path
 from plate_core.state_store import IllegalTransition
 from plate_core.cli import cmd_adopt
 from plate_core.self_migrate import verify_self_migrate
 from plate_core.what_next import recommend_what_next
+
+
+def _ensure_plate_src_on_path() -> None:
+    root = Path(__file__).resolve().parents[1]
+    src = root / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+
+
+def _mp_start_adoption_session(
+    repo_str: str, force: bool, iso: str | None, queue: mp.Queue
+) -> None:
+    _ensure_plate_src_on_path()
+    from plate_core.adoption import start_adoption_session
+
+    out = start_adoption_session(Path(repo_str), force=force, now_iso=iso)
+    queue.put(out)
 
 
 class AssessAdoptionReadinessTests(unittest.TestCase):
@@ -674,8 +695,146 @@ class TestAdoptionStateMachine1396(unittest.TestCase):
             fixed = start_adoption_session(
                 root, force=True, now_iso="2026-01-01T00:00:00+00:00"
             )
+            session = json.loads(marker.read_text(encoding="utf-8"))
         self.assertEqual(blocked["error"], "marker_unreadable")
         self.assertTrue(fixed["started"])
+        self.assertEqual(
+            session.get("start_history_note"), "prior_history_lost_unreadable_marker"
+        )
+
+    def test_session_status_unreadable_and_non_object_markers(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / ".agentic" / "adoption" / "session.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("[1, 2, 3]", encoding="utf-8")
+            list_status = adoption_session_status(root)
+            marker.write_text("{not-json", encoding="utf-8")
+            corrupt_status = adoption_session_status(root)
+        self.assertFalse(list_status["ok"])
+        self.assertEqual(list_status["error"], "marker_unreadable")
+        self.assertFalse(corrupt_status["ok"])
+        self.assertEqual(corrupt_status["error"], "marker_unreadable")
+
+    def test_complete_completed_with_now_iso_illegal(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start_adoption_session(root, now_iso="2026-01-01T00:00:00+00:00")
+            complete_adoption_session(root, now_iso="2026-01-01T00:05:00+00:00")
+            again = complete_adoption_session(
+                root, now_iso="2026-01-01T00:06:00+00:00"
+            )
+        self.assertFalse(again["ok"])
+        self.assertEqual(again["error"], "illegal_transition")
+
+    def test_complete_missing_started_at_no_session(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / ".agentic" / "adoption" / "session.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text(json.dumps({"finished_at": None}), encoding="utf-8")
+            done = complete_adoption_session(root)
+        self.assertEqual(done["error"], "no_session")
+
+    def test_apply_suspected_seeded_requires_force(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / ".agentic" / "adoption" / "first_qa_seed.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text(
+                json.dumps({"titles": ["a", "b", "c"], "count": 3}),
+                encoding="utf-8",
+            )
+
+            def runner(_plan):
+                return {"ok": True}
+
+            blocked = plan_first_qa_seed(root, apply=True, runner=runner)
+            allowed = plan_first_qa_seed(root, apply=True, force=True, runner=runner)
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(blocked["error"], "suspected_seeded_requires_force")
+        self.assertFalse(blocked.get("applied"))
+        self.assertTrue(allowed["ok"])
+        self.assertTrue(allowed.get("applied"))
+
+    def test_apply_marker_write_failure_not_applied(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def runner(_plan):
+                return {"ok": True}
+
+            with patch(
+                "plate_core.adoption._atomic_write_json_marker",
+                side_effect=OSError("disk full"),
+            ):
+                report = plan_first_qa_seed(root, apply=True, runner=runner)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report.get("applied"))
+        self.assertIn(report.get("error"), ("disk full", "marker_write_failed"))
+
+    def test_concurrent_start_from_absent_single_winner(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = mp.get_context("spawn")
+            q: mp.Queue = ctx.Queue()
+            procs = [
+                ctx.Process(
+                    target=_mp_start_adoption_session,
+                    args=(str(root), False, f"2026-01-0{i+1}T00:00:00+00:00", q),
+                )
+                for i in range(2)
+            ]
+            for p in procs:
+                p.start()
+            for p in procs:
+                p.join(timeout=120)
+                self.assertEqual(p.exitcode, 0)
+            results = [q.get(timeout=30) for _ in procs]
+        self.assertTrue(all(r.get("ok") for r in results))
+        self.assertFalse(any(r.get("error") for r in results))
+        started = [r for r in results if r.get("started")]
+        already = [r for r in results if r.get("already_active")]
+        self.assertEqual(len(started), 1)
+        self.assertEqual(len(already), 1)
+
+    def test_concurrent_force_restarts_preserve_history(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start_adoption_session(root, now_iso="2026-01-01T00:00:00+00:00")
+            marker = root / ".agentic" / "adoption" / "session.json"
+            session = json.loads(marker.read_text(encoding="utf-8"))
+            session["start_history"] = [
+                {"started_at": "2020-01-01T00:00:00+00:00", "finished_at": None},
+                {"started_at": "2020-01-02T00:00:00+00:00", "finished_at": None},
+            ]
+            marker.write_text(json.dumps(session, indent=2) + "\n", encoding="utf-8")
+
+            ctx = mp.get_context("spawn")
+            q: mp.Queue = ctx.Queue()
+            procs = [
+                ctx.Process(
+                    target=_mp_start_adoption_session,
+                    args=(str(root), True, f"2026-02-0{i}T00:00:00+00:00", q),
+                )
+                for i in range(1, 4)
+            ]
+            for p in procs:
+                p.start()
+            for p in procs:
+                p.join(timeout=120)
+                self.assertEqual(p.exitcode, 0)
+            for _ in procs:
+                q.get(timeout=30)
+
+            for _ in range(25):
+                state, data = _load_session_marker_path(marker)
+                self.assertIn(state, ("active", "completed"))
+                self.assertIsInstance(data, dict)
+
+            final = json.loads(marker.read_text(encoding="utf-8"))
+            history = final.get("start_history") or []
+            self.assertEqual(len(history), 5)
 
     def test_derive_readiness_phase(self):
         self.assertEqual(

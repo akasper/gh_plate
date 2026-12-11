@@ -655,6 +655,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
         report = plan_first_qa_seed(
             getattr(args, "repo_root", ".") or ".",
             apply=bool(getattr(args, "apply_first_qa", False)),
+            force=bool(getattr(args, "force", False)),
             runner=None,
         )
         if args.json:
