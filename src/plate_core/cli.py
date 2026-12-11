@@ -3669,7 +3669,10 @@ def cmd_stub(args: argparse.Namespace) -> int:
         return 0
 
     if getattr(args, "abandon", None):
-        out = abandon_stub_create(str(args.abandon))
+        out = abandon_stub_create(
+            str(args.abandon),
+            force=bool(getattr(args, "force", False)),
+        )
         if args.json:
             print(json.dumps(out))
             return 0 if out.get("ok") else 1
@@ -6361,6 +6364,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--abandon",
         metavar="DRAFT_ID",
         help="Abandon pending_create and return draft to pre-create status (#1395)",
+    )
+    stub.add_argument(
+        "--force",
+        action="store_true",
+        help="With --abandon: allow abandoning ambiguous pending_create after list scan",
     )
     stub.add_argument("--apply", action="store_true", help="Actually create (default dry for --create; with --intent creates on GH)")
     stub.add_argument("--dry-create", dest="dry_create", action="store_true", help="After author, dry-run create payload")

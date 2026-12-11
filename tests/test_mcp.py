@@ -38,7 +38,7 @@ class McpTests(unittest.TestCase):
                 "arguments": {"draft_id": "stub-test01"},
             },
         )
-        mock_abandon.assert_called_once_with("stub-test01")
+        mock_abandon.assert_called_once_with("stub-test01", force=False)
         payload = json.loads(mock_write.call_args[0][0]["result"]["content"][0]["text"])
         self.assertTrue(payload["ok"])
 

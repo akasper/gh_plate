@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
-from plate_core.github_client import GhApiError
+from plate_core.github_client import GhApiError, GhClient
 from plate_core.state_store import IllegalTransition, locked_json
 from plate_core.stubs import (
     STUB_DRAFT_MACHINE,
@@ -193,7 +195,7 @@ class TestAuthorRefine(unittest.TestCase):
             use_live_budget=False,
         )
         mock = MagicMock()
-        mock.api.side_effect = lambda url, method="GET", fields=None, retries=3: (
+        mock.api.side_effect = lambda url, method="GET", fields=None, retries=3, **kwargs: (
             {"number": 99, "html_url": "https://example.com/99"}
             if method == "POST"
             else []
@@ -308,7 +310,7 @@ class TestStubDraftStateMachine(unittest.TestCase):
         )
         did = r["draft"]["id"]
         mock = MagicMock()
-        mock.api.side_effect = lambda url, method="GET", fields=None, retries=3: (
+        mock.api.side_effect = lambda url, method="GET", fields=None, retries=3, **kwargs: (
             {"number": 42, "html_url": "https://example.com/42"}
             if method == "POST"
             else []
@@ -345,7 +347,7 @@ class TestStubDraftStateMachine(unittest.TestCase):
 
         mock = MagicMock()
 
-        def _api(url, method="GET", fields=None, retries=3):
+        def _api(url, method="GET", fields=None, retries=3, **kwargs):
             if method == "POST":
                 raise AssertionError("POST must not run when issue already exists")
             if "/issues?" in url:
@@ -416,7 +418,7 @@ class TestStubDraftStateMachine(unittest.TestCase):
         refine_stub(did, mark_ready=True, base_dir=self.base)
         mock = MagicMock()
 
-        def _api(url, method="GET", fields=None, retries=3):
+        def _api(url, method="GET", fields=None, retries=3, **kwargs):
             if "/issues?" in url:
                 return []
             if method == "POST":
@@ -526,11 +528,18 @@ class TestStubDraftStateMachine(unittest.TestCase):
             row["status"] = "pending_create"
             row.setdefault("metadata", {})["pending_create_from"] = "draft"
             row["metadata"]["pending_create_at"] = row.get("updated_at")
-        out = abandon_stub_create(did, base_dir=self.base)
+        mock = MagicMock()
+        mock.api.return_value = []
+        out = abandon_stub_create(
+            did,
+            base_dir=self.base,
+            client=mock,
+            repo="akasper/plate",
+        )
         self.assertTrue(out.get("ok"))
         row = list_stubs(status="draft", base_dir=self.base)[0]
         self.assertEqual(row["status"], "draft")
-        self.assertNotIn("pending_create_at", row.get("metadata") or {})
+        self.assertIn("pending_create_at", row.get("metadata") or {})
 
     def test_list_page_cap_skips_post(self):
         r = author_stub("x", base_dir=self.base, use_live_budget=False)
@@ -541,7 +550,7 @@ class TestStubDraftStateMachine(unittest.TestCase):
             row["status"] = "pending_create"
             row.setdefault("metadata", {})["pending_create_at"] = row.get("updated_at")
 
-        def _fake_page(url, method="GET", fields=None, retries=3):
+        def _fake_page(url, method="GET", fields=None, retries=3, **kwargs):
             if method == "POST":
                 raise AssertionError("POST must not run when list cap hit")
             if "/issues?" not in url:
@@ -572,7 +581,7 @@ class TestStubDraftStateMachine(unittest.TestCase):
             row.setdefault("metadata", {})[_CREATE_AMBIGUOUS_META] = True
         mock = MagicMock()
 
-        def _api(url, method="GET", fields=None, retries=3):
+        def _api(url, method="GET", fields=None, retries=3, **kwargs):
             if "/issues?" in url:
                 return []
             if method == "POST":
@@ -589,6 +598,7 @@ class TestStubDraftStateMachine(unittest.TestCase):
             use_live_budget=False,
         )
         self.assertFalse(out.get("ok"))
+        self.assertTrue(out.get("needs_force_abandon"))
         self.assertEqual(
             list_stubs(status="pending_create", base_dir=self.base)[0]["status"],
             "pending_create",
@@ -599,7 +609,7 @@ class TestStubDraftStateMachine(unittest.TestCase):
         did = r["draft"]["id"]
         mock = MagicMock()
 
-        def _api(url, method="GET", fields=None, retries=3):
+        def _api(url, method="GET", fields=None, retries=3, **kwargs):
             if "/issues?" in url:
                 return []
             if method == "POST":
@@ -660,16 +670,16 @@ class TestStubDraftStateMachine(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(found.get("number"), 2)
 
-    def test_permanent_non_http_error_abandons(self):
+    def test_non_http_error_stays_pending_create(self):
         r = author_stub("x", base_dir=self.base, use_live_budget=False)
         did = r["draft"]["id"]
         mock = MagicMock()
 
-        def _api(url, method="GET", fields=None, retries=3):
+        def _api(url, method="GET", fields=None, retries=3, **kwargs):
             if "/issues?" in url:
                 return []
             if method == "POST":
-                raise ValueError("invalid label payload")
+                raise ValueError("unexpected local failure")
             return []
 
         mock.api.side_effect = _api
@@ -682,8 +692,167 @@ class TestStubDraftStateMachine(unittest.TestCase):
             use_live_budget=False,
         )
         self.assertFalse(out.get("ok"))
-        self.assertTrue(out.get("abandoned"))
-        self.assertEqual(list_stubs(status="draft", base_dir=self.base)[0]["status"], "draft")
+        self.assertFalse(out.get("abandoned"))
+        self.assertEqual(
+            list_stubs(status="pending_create", base_dir=self.base)[0]["status"],
+            "pending_create",
+        )
+
+    def test_broad_scan_after_filtered_miss_relabel(self):
+        r = author_stub("x", issue_type="Feature", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        marker = render_stub_marker({"id": did, "status": "stub"})
+        calls: list[str] = []
+
+        def _api(url, method="GET", fields=None, retries=3, **kwargs):
+            if method == "POST":
+                raise AssertionError("POST must not run when broad scan finds issue")
+            if "/issues?" in url:
+                calls.append(url)
+                if "labels=" in url:
+                    return []
+                return [{"number": 9, "body": marker, "html_url": "https://example.com/9"}]
+            return []
+
+        mock = MagicMock()
+        mock.api.side_effect = _api
+        out = create_stub_issue(
+            did,
+            dry_run=False,
+            client=mock,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        self.assertTrue(out.get("ok"))
+        self.assertEqual(out.get("number"), 9)
+        self.assertTrue(any("labels=" in u for u in calls))
+        self.assertTrue(any("labels=" not in u for u in calls))
+
+    def test_abandon_refuses_ambiguous_without_force(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        path = _store_path(self.base)
+        with locked_json(path, missing_factory=_empty_store) as data:
+            row = next(d for d in data["drafts"] if d["id"] == did)
+            row["status"] = "pending_create"
+            row.setdefault("metadata", {})[_CREATE_AMBIGUOUS_META] = True
+        mock = MagicMock()
+        mock.api.return_value = []
+        out = abandon_stub_create(did, base_dir=self.base, client=mock, repo="akasper/plate")
+        self.assertFalse(out.get("ok"))
+        self.assertTrue(out.get("needs_force_abandon"))
+
+    def test_abandon_links_existing_issue(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        marker = render_stub_marker({"id": did, "status": "stub"})
+        path = _store_path(self.base)
+        with locked_json(path, missing_factory=_empty_store) as data:
+            row = next(d for d in data["drafts"] if d["id"] == did)
+            row["status"] = "pending_create"
+        mock = MagicMock()
+        mock.api.return_value = [
+            {"number": 88, "body": marker, "html_url": "https://example.com/88"}
+        ]
+        out = abandon_stub_create(did, base_dir=self.base, client=mock, repo="akasper/plate")
+        self.assertTrue(out.get("ok"))
+        self.assertEqual(out.get("status"), "created")
+        self.assertEqual(list_stubs(status="created", base_dir=self.base)[0]["github_number"], 88)
+
+    def test_abandon_finds_issue_two_hours_after_pending_create_at(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        marker = render_stub_marker({"id": did, "status": "stub"})
+        old_at = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        path = _store_path(self.base)
+        with locked_json(path, missing_factory=_empty_store) as data:
+            row = next(d for d in data["drafts"] if d["id"] == did)
+            row["status"] = "pending_create"
+            row.setdefault("metadata", {})["pending_create_at"] = old_at
+        mock = MagicMock()
+
+        def _api(url, method="GET", fields=None, retries=3, **kwargs):
+            if "/issues?" not in url:
+                return {}
+            self.assertIn("since=", url)
+            return [{"number": 44, "body": marker, "html_url": "https://example.com/44"}]
+
+        mock.api.side_effect = _api
+        out = abandon_stub_create(did, base_dir=self.base, client=mock, repo="akasper/plate")
+        self.assertTrue(out.get("ok"))
+        self.assertEqual(out.get("number"), 44)
+
+    @patch("plate_core.stubs._CREATE_POST_TIMEOUT_SEC", 0.15)
+    def test_create_post_subprocess_timeout_bounded(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        posts: list[int] = []
+
+        def runner(cmd, **kwargs):
+            if "-X" in cmd and cmd[cmd.index("-X") + 1] == "POST":
+                posts.append(1)
+                assert kwargs.get("timeout") == 0.15
+                time.sleep(0.5)
+                return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+
+        gh = GhClient(runner=runner)
+        out = create_stub_issue(
+            did,
+            dry_run=False,
+            client=gh,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        self.assertFalse(out.get("ok"))
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(
+            list_stubs(status="pending_create", base_dir=self.base)[0]["status"],
+            "pending_create",
+        )
+
+    @patch("plate_core.stubs._CREATE_POST_TIMEOUT_SEC", 0.15)
+    def test_concurrent_create_timeout_only_one_post(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        posts: list[int] = []
+        post_lock = threading.Lock()
+        barrier = threading.Barrier(2)
+
+        def runner(cmd, **kwargs):
+            if "-X" in cmd and cmd[cmd.index("-X") + 1] == "POST":
+                with post_lock:
+                    posts.append(1)
+                time.sleep(0.5)
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout='{"number":1,"html_url":"https://x/1"}', stderr=""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+
+        gh = GhClient(runner=runner)
+        results: list[dict] = []
+
+        def worker():
+            barrier.wait()
+            results.append(
+                create_stub_issue(
+                    did,
+                    dry_run=False,
+                    client=gh,
+                    repo="akasper/plate",
+                    base_dir=self.base,
+                    use_live_budget=False,
+                )
+            )
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(posts), 1)
 
     def test_concurrent_resume_single_post(self):
         r = author_stub("x", base_dir=self.base, use_live_budget=False)
@@ -693,7 +862,7 @@ class TestStubDraftStateMachine(unittest.TestCase):
         post_lock = threading.Lock()
         barrier = threading.Barrier(2)
 
-        def _api(url, method="GET", fields=None, retries=3):
+        def _api(url, method="GET", fields=None, retries=3, **kwargs):
             nonlocal post_count
             if "/issues?" in url:
                 return []

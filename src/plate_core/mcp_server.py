@@ -1230,6 +1230,7 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
         elif name == "plate_stub_abandon":
             payload = abandon_stub_create(
                 str(args.get("draft_id") or args.get("id") or ""),
+                force=bool(args.get("force")),
             )
         elif name == "plate_stub_create":
             br = args.get("budget_remaining")
@@ -3929,6 +3930,10 @@ def run() -> None:
                                     "properties": {
                                         "draft_id": {"type": "string"},
                                         "id": {"type": "string"},
+                                        "force": {
+                                            "type": "boolean",
+                                            "description": "Allow abandoning ambiguous pending_create when list finds no marker match",
+                                        },
                                     },
                                     "required": ["draft_id"],
                                 },
