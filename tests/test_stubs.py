@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -14,8 +16,9 @@ from plate_core.stubs import (
     STUB_DRAFT_STATUS_DOC,
     _empty_store,
     _issue_body_matches_draft,
-    _search_issue_for_draft_resume,
+    _list_issue_for_draft_resume,
     _store_path,
+    abandon_stub_create,
     author_stub,
     create_stub_issue,
     detect_issue_type,
@@ -79,7 +82,6 @@ class TestAuthorRefine(unittest.TestCase):
             .date()
             .isoformat()
         )
-        # remaining=5000, per_cycle=10000 → would_pause; stub dry est=2000 < 5000
         save_budget_spend(
             {
                 "date": today,
@@ -189,7 +191,11 @@ class TestAuthorRefine(unittest.TestCase):
             use_live_budget=False,
         )
         mock = MagicMock()
-        mock.api.return_value = {"number": 99, "html_url": "https://example.com/99"}
+        mock.api.side_effect = lambda url, method="GET", fields=None, retries=3: (
+            {"number": 99, "html_url": "https://example.com/99"}
+            if method == "POST"
+            else []
+        )
         c = create_stub_issue(
             r["draft"]["id"],
             dry_run=False,
@@ -200,8 +206,10 @@ class TestAuthorRefine(unittest.TestCase):
         )
         self.assertTrue(c["ok"])
         self.assertEqual(c["number"], 99)
-        self.assertEqual(mock.api.call_count, 1)
-        self.assertEqual(mock.api.call_args.kwargs.get("method"), "POST")
+        post_call = next(
+            c for c in mock.api.call_args_list if c.kwargs.get("method") == "POST"
+        )
+        self.assertEqual(post_call.kwargs.get("retries"), 1)
         updated = list_stubs(status="created", base_dir=self.base)
         self.assertEqual(len(updated), 1)
         self.assertEqual(updated[0]["github_number"], 99)
@@ -298,7 +306,11 @@ class TestStubDraftStateMachine(unittest.TestCase):
         )
         did = r["draft"]["id"]
         mock = MagicMock()
-        mock.api.return_value = {"number": 42, "html_url": "https://example.com/42"}
+        mock.api.side_effect = lambda url, method="GET", fields=None, retries=3: (
+            {"number": 42, "html_url": "https://example.com/42"}
+            if method == "POST"
+            else []
+        )
         create_stub_issue(
             did,
             dry_run=False,
@@ -327,25 +339,23 @@ class TestStubDraftStateMachine(unittest.TestCase):
         with locked_json(path, missing_factory=_empty_store) as data:
             row = next(d for d in data["drafts"] if d["id"] == did)
             row["status"] = "pending_create"
+            row.setdefault("metadata", {})["pending_create_at"] = row.get("updated_at")
 
         mock = MagicMock()
 
-        def _api(url, method="GET", fields=None):
-            if url.startswith("search/issues"):
-                self.assertNotIn(" ", url.split("?", 1)[-1])
-                return {
-                    "items": [
-                        {
-                            "title": "other",
-                            "number": 77,
-                            "html_url": "https://example.com/77",
-                            "body": f"pre\n{marker_body}\n",
-                        }
-                    ]
-                }
+        def _api(url, method="GET", fields=None, retries=3):
             if method == "POST":
                 raise AssertionError("POST must not run when issue already exists")
-            return {}
+            if "/issues?" in url:
+                return [
+                    {
+                        "title": "other",
+                        "number": 77,
+                        "html_url": "https://example.com/77",
+                        "body": f"pre\n{marker_body}\n",
+                    }
+                ]
+            return []
 
         mock.api.side_effect = _api
         c = create_stub_issue(
@@ -365,14 +375,17 @@ class TestStubDraftStateMachine(unittest.TestCase):
         updated = list_stubs(status="created", base_dir=self.base)
         self.assertEqual(updated[0]["github_number"], 77)
 
-    def test_resume_search_query_encoded(self):
-        mock = MagicMock(return_value={"items": []})
-        _search_issue_for_draft_resume(mock, "akasper/plate", "stub-deadbeef")
+    def test_resume_list_query_encoded(self):
+        mock = MagicMock(return_value=[])
+        _list_issue_for_draft_resume(
+            mock, "akasper/plate", "stub-deadbeef", "2026-01-01T00:00:00+00:00"
+        )
         url = mock.api.call_args[0][0]
-        self.assertTrue(url.startswith("search/issues?q="))
+        self.assertIn("/issues?", url)
         self.assertNotIn(" ", url)
+        self.assertEqual(mock.api.call_args.kwargs.get("retries"), 1)
 
-    def test_resume_search_error_stays_pending(self):
+    def test_resume_list_error_stays_pending(self):
         r = author_stub("x", base_dir=self.base, use_live_budget=False)
         did = r["draft"]["id"]
         path = _store_path(self.base)
@@ -400,7 +413,15 @@ class TestStubDraftStateMachine(unittest.TestCase):
         did = r["draft"]["id"]
         refine_stub(did, mark_ready=True, base_dir=self.base)
         mock = MagicMock()
-        mock.api.side_effect = GhApiError("HTTP 422 Validation Failed")
+
+        def _api(url, method="GET", fields=None, retries=3):
+            if "/issues?" in url:
+                return []
+            if method == "POST":
+                raise GhApiError("HTTP 422 Validation Failed")
+            return []
+
+        mock.api.side_effect = _api
         out = create_stub_issue(
             did,
             dry_run=False,
@@ -450,6 +471,25 @@ class TestStubDraftStateMachine(unittest.TestCase):
             "pending_create",
         )
 
+    def test_empty_post_response_not_created(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        mock = MagicMock()
+        mock.api.return_value = {}
+        out = create_stub_issue(
+            did,
+            dry_run=False,
+            client=mock,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        self.assertFalse(out.get("ok"))
+        self.assertEqual(out.get("status"), "pending_create")
+        row = list_stubs(status="all", base_dir=self.base)[0]
+        self.assertIsNone(row.get("github_number"))
+        self.assertEqual(row.get("status"), "pending_create")
+
     def test_resume_requires_exact_marker_id(self):
         did = "stub-exactid01"
         wrong = render_stub_marker({"id": "stub-other", "status": "stub"})
@@ -466,6 +506,97 @@ class TestStubDraftStateMachine(unittest.TestCase):
                 did,
             )
         )
+
+    def test_stub_marker_payload_uses_last_block(self):
+        from plate_core.stubs import _stub_marker_payload
+
+        first = render_stub_marker({"id": "stub-old", "status": "stub"})
+        last = render_stub_marker({"id": "stub-new", "status": "stub"})
+        payload = _stub_marker_payload(f"{first}\n{last}")
+        self.assertEqual(payload.get("id"), "stub-new")
+
+    def test_abandon_stub_create(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        path = _store_path(self.base)
+        with locked_json(path, missing_factory=_empty_store) as data:
+            row = next(d for d in data["drafts"] if d["id"] == did)
+            row["status"] = "pending_create"
+            row.setdefault("metadata", {})["pending_create_from"] = "draft"
+        out = abandon_stub_create(did, base_dir=self.base)
+        self.assertTrue(out.get("ok"))
+        self.assertEqual(list_stubs(status="draft", base_dir=self.base)[0]["status"], "draft")
+
+    def test_permanent_non_http_error_abandons(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        mock = MagicMock()
+
+        def _api(url, method="GET", fields=None, retries=3):
+            if "/issues?" in url:
+                return []
+            if method == "POST":
+                raise ValueError("invalid label payload")
+            return []
+
+        mock.api.side_effect = _api
+        out = create_stub_issue(
+            did,
+            dry_run=False,
+            client=mock,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        self.assertFalse(out.get("ok"))
+        self.assertTrue(out.get("abandoned"))
+        self.assertEqual(list_stubs(status="draft", base_dir=self.base)[0]["status"], "draft")
+
+    def test_concurrent_resume_single_post(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+
+        post_count = 0
+        post_lock = threading.Lock()
+        barrier = threading.Barrier(2)
+
+        def _api(url, method="GET", fields=None, retries=3):
+            nonlocal post_count
+            if "/issues?" in url:
+                return []
+            if method == "POST":
+                with post_lock:
+                    post_count += 1
+                time.sleep(0.08)
+                return {"number": 55, "html_url": "https://example.com/55"}
+            return []
+
+        mock = MagicMock()
+        mock.api.side_effect = _api
+        results: list[dict] = []
+
+        def worker():
+            barrier.wait()
+            results.append(
+                create_stub_issue(
+                    did,
+                    dry_run=False,
+                    client=mock,
+                    repo="akasper/plate",
+                    base_dir=self.base,
+                    use_live_budget=False,
+                )
+            )
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(post_count, 1)
+        created_rows = list_stubs(status="created", base_dir=self.base)
+        self.assertEqual(len(created_rows), 1)
+        self.assertEqual(created_rows[0]["github_number"], 55)
 
 
 if __name__ == "__main__":

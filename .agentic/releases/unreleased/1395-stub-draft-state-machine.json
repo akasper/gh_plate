@@ -2,9 +2,9 @@
   "slug": "1395-stub-draft-state-machine",
   "change_type": "hardening",
   "surface": "src/plate_core/stubs.py, tests/test_stubs.py, docs/agents/stub-issues.md",
-  "summary": "Explicit stub draft lifecycle state machine with locked drafts.json, pending_create crash-safe resume via GitHub title search, and rejection of post-create local label drift.",
+  "summary": "Explicit stub draft lifecycle state machine with locked drafts.json, list-based pending_create resume by marker id, create lease, and post-create refine rejection.",
   "migration_impact": "No API break; create_stub_issue still defaults dry_run=true. Resume links by PLATE-STUB draft id in issue body (not title). Refine/create/mark_ready behavior matches pre-#1395 except post-create local label edits remain rejected.",
-  "agent_notes": "Uses state_store.Machine + locked_json for .agentic/stubs/drafts.json writers. Resume search may lag on GitHub index; is:open skips issues closed before resume. Deferred: cross-process resume lease; rely on existing GhClient POST retries rather than duplicate rollback heuristics beyond definite 4xx.",
+  "agent_notes": "Uses state_store.Machine + locked_json. Resume uses REST issues list since pending_create_at; create POST retries=1; ~120s pending_create lease; abandon_stub_create for stuck rows.",
   "breaking": false,
   "links": ["#1395", "#1383"]
 }

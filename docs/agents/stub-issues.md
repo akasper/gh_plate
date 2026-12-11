@@ -29,7 +29,7 @@ Autonomous `plate_stub_*` flows persist drafts under `.agentic/stubs/drafts.json
 | `draft` | New local stub (initial) |
 | `refining` | Q&A / acceptance-criteria refinement in progress |
 | `ready` | Marked ready-to-work on the local draft (label changes are local until create) |
-| `pending_create` | GitHub create in flight; written before POST so retries can resume without duplicate issues |
+| `pending_create` | GitHub create in flight; written before POST with a short lease and list-based resume by PLATE-STUB draft id (best-effort dedupe — ambiguous POST/timeouts stay pending until resume or `abandon_stub_create`) |
 | `created` | Terminal — linked to a GitHub issue number and URL |
 
 The stubs feed surfaces `draft`, `refining`, and `pending_create` only. After `created`, `refine_stub` calls that would change GitHub labels (for example `mark_ready`) are rejected.
