@@ -206,6 +206,55 @@ def validate_update_stage(
     )
 
 
+def _cleared_checkpoint_ids(run: dict[str, Any]) -> set[str]:
+    return {str(x) for x in (run.get("cleared_checkpoints") or [])}
+
+
+def supersede_run_checkpoint(run: dict[str, Any], checkpoint_id: str | None) -> None:
+    """Mark a checkpoint id unusable for this run; clear active approval fields."""
+    run.pop("last_gate_checks", None)
+    if not checkpoint_id or checkpoint_id == "gate_checks":
+        run.pop("checkpoint_id", None)
+        return
+    cid = str(checkpoint_id)
+    if str(run.get("checkpoint_id") or "") == cid:
+        run.pop("checkpoint_id", None)
+    cleared = run.setdefault("cleared_checkpoints", [])
+    if cid not in _cleared_checkpoint_ids(run):
+        cleared.append(cid)
+
+
+def run_checkpoint_is_active(run: dict[str, Any], checkpoint_id: str | None = None) -> bool:
+    """True when ``checkpoint_id`` is the run's current checkpoint and not superseded."""
+    cid = checkpoint_id if checkpoint_id is not None else run.get("checkpoint_id")
+    if not cid:
+        return False
+    if str(run.get("checkpoint_id") or "") != str(cid):
+        return False
+    return str(cid) not in _cleared_checkpoint_ids(run)
+
+
+def checkpoint_belongs_to_run(
+    run: dict[str, Any],
+    checkpoint_id: str,
+    *,
+    base_dir: Path | None,
+) -> bool:
+    """Verify durable #648 checkpoint scope matches this run."""
+    try:
+        from .checkpoint import get_checkpoint
+    except Exception:
+        return True
+    rec = get_checkpoint(str(checkpoint_id), base_dir=base_dir)
+    if not rec:
+        return False
+    scope = rec.get("scope") if isinstance(rec.get("scope"), dict) else {}
+    scoped_run = scope.get("run_id")
+    if scoped_run and str(scoped_run) != str(run.get("id") or ""):
+        return False
+    return True
+
+
 def apply_rewind_checkpoint_invalidation(
     run: dict[str, Any],
     *,
@@ -227,7 +276,10 @@ def apply_rewind_checkpoint_invalidation(
     if not run.get("checkpoint_id") and not run.get("last_gate_checks"):
         return None
     cleared = run.pop("checkpoint_id", None)
-    run.pop("last_gate_checks", None)
+    if cleared:
+        supersede_run_checkpoint(run, str(cleared))
+    else:
+        run.pop("last_gate_checks", None)
     return str(cleared) if cleared else "gate_checks"
 
 
@@ -319,14 +371,14 @@ def budget_still_blocks_run(
     """Re-evaluate #634 budget gate before unblocking a run that never started spend."""
     est = int(run.get("cost_estimate_tokens") or 0)
     meta = run.get("metadata") if isinstance(run.get("metadata"), dict) else {}
-    effective = meta.get("budget_remaining")
-    if use_live_budget:
-        try:
-            from .autonomy import durable_budget_surface_pause, get_budget_snapshot
+    effective: int | None = None
+    try:
+        from .autonomy import durable_budget_surface_pause, get_budget_snapshot
 
-            snap = get_budget_snapshot(estimated_tokens=est, base_dir=budget_base_dir)
-            if snap.get("remaining_tokens") is not None:
-                effective = int(snap.get("remaining_tokens") or 0)
+        snap = get_budget_snapshot(estimated_tokens=est, base_dir=budget_base_dir)
+        if snap.get("remaining_tokens") is not None:
+            effective = int(snap.get("remaining_tokens") or 0)
+        if use_live_budget:
             surface = durable_budget_surface_pause(snap)
             if surface.get("pause") or snap.get("would_throttle"):
                 return True, str(
@@ -334,8 +386,12 @@ def budget_still_blocks_run(
                     or snap.get("gate_reason")
                     or "blocked: live budget estimate gate"
                 )
-        except Exception:
-            pass
+    except Exception:
+        snap = None
+    if effective is None:
+        br = meta.get("budget_remaining")
+        if br is not None:
+            effective = int(br)
     if effective is not None and est > int(effective):
         return True, f"blocked: est {est} > budget remaining {effective}"
     return False, None
