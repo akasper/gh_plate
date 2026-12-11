@@ -1,8 +1,11 @@
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
+from plate_core.github_client import GhApiError
 from plate_core.github_labels import (
     GITHUB_LABEL_DESCRIPTION_MAX_LENGTH,
+    fetch_repository_labels,
     find_overlong_shipped_label_descriptions,
     prepare_label_description,
     registry_label_case_mismatches,
@@ -52,6 +55,22 @@ class GitHubLabelDescriptionTests(unittest.TestCase):
                 ["Bug"],
                 [{"name": "Bug", "color": "d73a4a", "description": ""}],
             ),
+            [],
+        )
+
+
+class FetchRepositoryLabelsTests(unittest.TestCase):
+    def test_fetch_labels_raises_on_missing_repo_by_default(self):
+        client = Mock()
+        client.api.side_effect = GhApiError("gh: Not Found (HTTP 404)")
+        with self.assertRaises(GhApiError):
+            fetch_repository_labels(client, "owner/missing")
+
+    def test_fetch_labels_returns_empty_when_missing_repo_allowed(self):
+        client = Mock()
+        client.api.side_effect = GhApiError("gh: Not Found (HTTP 404)")
+        self.assertEqual(
+            fetch_repository_labels(client, "owner/missing", allow_missing_repo=True),
             [],
         )
 
