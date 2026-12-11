@@ -855,7 +855,12 @@ class TestPMCycle(unittest.TestCase):
                 record_ledger=False,
             )
             rid = started["run"]["id"]
-            update_bug_loop(rid, stage="done", status="done", base_dir=bdir)
+            from plate_core.bug_loop import advance_bug_loop
+
+            for _ in range(15):
+                adv = advance_bug_loop(rid, base_dir=bdir)
+                if adv.get("to_stage") == "done":
+                    break
             pm = ProjectManager(
                 repo=None,
                 state_dir=pm_dir,

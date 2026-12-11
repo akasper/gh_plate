@@ -22,16 +22,21 @@ from .work_loop_engine import (
     FEATURE_STAGES,
     InvalidRunStatus,
     InvalidStage,
+    InvalidStageTransition,
     RunNotActive,
     RunNotBlocked,
     TerminalRun,
-    assert_cancel_allowed,
+    advance_run_stage,
+    apply_cancel_run,
     assert_run_active_for_advance,
     assert_run_mutable,
+    find_run_in_store,
     next_stage as engine_next_stage,
     stage_names,
+    stage_names_with_guard,
     unblock_run,
-    validate_run_status,
+    validate_update_stage,
+    validate_update_status,
     validate_stage,
 )
 
@@ -41,6 +46,7 @@ MARKER_BEGIN = "<!-- PLATE-FEATURE-LOOP:BEGIN -->"
 MARKER_END = "<!-- PLATE-FEATURE-LOOP:END -->"
 
 STAGES = stage_names(FEATURE_STAGES)
+_GATE_EXIT_STAGES = stage_names_with_guard(FEATURE_STAGES, "babysit_gates")
 
 STAGE_PROMPTS: dict[str, str] = {
     "estimate_cost": (
@@ -563,11 +569,7 @@ def update_feature_loop(
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
     data = _load(base_dir)
-    found = None
-    for r in data["runs"]:
-        if r.get("id") == run_id:
-            found = r
-            break
+    found = find_run_in_store(data, run_id)
     if not found:
         return {"ok": False, "error": f"run not found: {run_id}"}
     mutating = any(
@@ -587,17 +589,19 @@ def update_feature_loop(
         except TerminalRun as exc:
             return {"ok": False, "error": str(exc), "run": found}
     if stage:
+        cur = str(found.get("stage") or "estimate_cost")
         try:
-            validate_stage(stage, FEATURE_STAGES)
-        except InvalidStage as exc:
+            validate_update_stage(cur, stage, FEATURE_STAGES)
+        except (InvalidStage, InvalidStageTransition) as exc:
             return {"ok": False, "error": str(exc), "run": found}
-        found["stage"] = stage
-        found.setdefault("history", []).append(
-            {"ts": _now(), "stage": stage, "event": "set_stage"}
-        )
+        if stage != cur:
+            found["stage"] = stage
+            found.setdefault("history", []).append(
+                {"ts": _now(), "stage": stage, "event": "set_stage"}
+            )
     if status:
         try:
-            validate_run_status(status)
+            validate_update_status(status)
         except InvalidRunStatus as exc:
             return {"ok": False, "error": str(exc), "run": found}
         found["status"] = status
@@ -735,11 +739,7 @@ def advance_feature_loop(
     gates: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     data = _load(base_dir)
-    found = None
-    for r in data["runs"]:
-        if r.get("id") == run_id:
-            found = r
-            break
+    found = find_run_in_store(data, run_id)
     if not found:
         return {"ok": False, "error": f"run not found: {run_id}"}
     try:
@@ -759,8 +759,7 @@ def advance_feature_loop(
         validate_stage(cur, FEATURE_STAGES)
     except InvalidStage as exc:
         return {"ok": False, "error": str(exc), "run": found}
-    # Gate: cannot leave babysit / merge_eligible if gates say not clean (when provided)
-    if cur in ("babysit", "merge_eligible") and gates is not None:
+    if cur in _GATE_EXIT_STAGES and gates is not None:
         from .pr_babysit import evaluate_babysit_gates
 
         gate = evaluate_babysit_gates(gates)
@@ -793,18 +792,13 @@ def advance_feature_loop(
 
     skip_cp = force_skip_checkpoint or not found.get("requires_human")
     skip_m = skip_media or not found.get("needs_media_approval")
-    if cur == "babysit" and found.get("requires_human") and not force_skip_checkpoint:
-        nxt = "human_checkpoint"
-    else:
-        nxt = next_stage(cur, skip_checkpoint=skip_cp, skip_media=skip_m)
+    nxt = next_stage(cur, skip_checkpoint=skip_cp, skip_media=skip_m)
 
     opened_cp = None
     if nxt == "human_checkpoint":
         opened_cp = _open_human_checkpoint_for_run(found, base_dir=base_dir)
 
-    found["stage"] = nxt
-    if nxt == "done":
-        found["status"] = "done"
+    advance_run_stage(found, FEATURE_STAGES, nxt)
     found.setdefault("history", []).append(
         {"ts": _now(), "stage": nxt, "event": "advanced", "from": cur}
     )
@@ -890,19 +884,18 @@ def cancel_feature_loop(
     run_id: str, *, note: str = "", base_dir: Path | None = None
 ) -> dict[str, Any]:
     data = _load(base_dir)
-    found = None
-    for r in data["runs"]:
-        if r.get("id") == run_id:
-            found = r
-            break
+    found = find_run_in_store(data, run_id)
     if not found:
         return {"ok": False, "error": f"run not found: {run_id}"}
-    assert_cancel_allowed(found)
-    found["status"] = "cancelled"
-    found.setdefault("notes", []).append(note or "cancelled")
-    found.setdefault("history", []).append(
-        {"ts": _now(), "stage": found.get("stage"), "event": "cancelled"}
-    )
+    try:
+        changed = apply_cancel_run(found)
+    except TerminalRun as exc:
+        return {"ok": False, "error": str(exc), "run": found}
+    if changed:
+        found.setdefault("notes", []).append(note or "cancelled")
+        found.setdefault("history", []).append(
+            {"ts": _now(), "stage": found.get("stage"), "event": "cancelled"}
+        )
     found["updated_at"] = _now()
     _save(data, base_dir)
     return {"ok": True, "run": found, "packet": stage_packet(found)}
@@ -912,11 +905,7 @@ def unblock_feature_loop(
     run_id: str, *, note: str = "", base_dir: Path | None = None
 ) -> dict[str, Any]:
     data = _load(base_dir)
-    found = None
-    for r in data["runs"]:
-        if r.get("id") == run_id:
-            found = r
-            break
+    found = find_run_in_store(data, run_id)
     if not found:
         return {"ok": False, "error": f"run not found: {run_id}"}
     try:

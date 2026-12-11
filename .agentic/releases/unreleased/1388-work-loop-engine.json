@@ -1,6 +1,6 @@
 {
   "slug": "1388-work-loop-engine",
-  "change_type": "fix",
+  "change_type": "hardening",
   "surface": "plate_core feature_loop / bug_loop stage machines",
   "summary": "Table-driven work_loop_engine shares FEATURE_STAGES and BUG_STAGES; terminal runs are immutable, unknown stages are rejected, budget-blocked runs unblock to active, and cancel no longer overwrites stage on done runs.",
   "migration_impact": "Hand-edited runs.json with stage blocked or cancelled should use run status only; use unblock_feature_loop / unblock_bug_loop to recover budget-blocked starts.",
@@ -8,7 +8,7 @@
     "1. If a run used stage cancelled, set status cancelled and restore a real pipeline stage before advancing.",
     "2. After a budget-blocked start, call unblock_*_loop instead of editing runs.json to flip status to active."
   ],
-  "agent_notes": "MCP cancel tools unchanged; unblock is library-only in this change (scope). cancel on a done run raises TerminalRun.",
+  "agent_notes": "Public next_stage() in feature_loop and bug_loop now raises InvalidStage for unknown stages instead of rewinding to the first stage. MCP cancel tools unchanged; unblock is library-only (scope). Legacy runs.json repair for stage cancelled/blocked and atomic locked writes to runs.json are deferred.",
   "breaking": false,
   "links": ["#1388", "#1383"],
   "verification": [

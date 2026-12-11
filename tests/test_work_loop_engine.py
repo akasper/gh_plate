@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import io
+import json
+import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
-from plate_core.bug_loop import advance_bug_loop, start_bug_loop, unblock_bug_loop
+from plate_core.bug_loop import (
+    advance_bug_loop,
+    cancel_bug_loop,
+    start_bug_loop,
+    unblock_bug_loop,
+    update_bug_loop,
+)
+from plate_core.cli import main
 from plate_core.feature_loop import (
     advance_feature_loop,
+    cancel_feature_loop,
     start_feature_loop,
     unblock_feature_loop,
     update_feature_loop,
@@ -17,8 +30,9 @@ from plate_core.work_loop_engine import (
     BUG_STAGES,
     FEATURE_STAGES,
     InvalidStage,
-    TerminalRun,
+    StageDef,
     next_stage,
+    validate_stage_table,
 )
 
 
@@ -55,6 +69,24 @@ class TestUnknownStage(unittest.TestCase):
             next_stage("blocked", BUG_STAGES)
 
 
+class TestStageTableValidation(unittest.TestCase):
+    def test_rejects_duplicate_and_bad_skip(self):
+        bad = (
+            StageDef("plan"),
+            StageDef("plan"),
+            StageDef("done"),
+        )
+        with self.assertRaises(ValueError):
+            validate_stage_table(bad, table_name="bad")
+        bad_skip = (
+            StageDef("plan"),
+            StageDef("x", skip_if="typo_flag"),
+            StageDef("done"),
+        )
+        with self.assertRaises(ValueError):
+            validate_stage_table(bad_skip, table_name="bad_skip")
+
+
 class TestTerminalRuns(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -86,16 +118,12 @@ class TestTerminalRuns(unittest.TestCase):
             if stage == "done":
                 break
         self.assertEqual(stage, "done")
-        self.assertEqual(
-            advance_feature_loop(rid, skip_media=True, base_dir=self.base)["run"]["status"],
-            "done",
-        )
         upd = update_feature_loop(rid, stage="plan", base_dir=self.base)
         self.assertFalse(upd["ok"])
         adv = advance_feature_loop(rid, base_dir=self.base)
         self.assertFalse(adv["ok"])
 
-    def test_cancel_done_raises(self):
+    def test_cancel_done_returns_error_dict(self):
         r = start_bug_loop(
             bug_number=2,
             bug_title="t",
@@ -109,10 +137,74 @@ class TestTerminalRuns(unittest.TestCase):
             out = advance_bug_loop(rid, base_dir=self.base)
             if out.get("to_stage") == "done":
                 break
-        with self.assertRaises(TerminalRun):
-            from plate_core.bug_loop import cancel_bug_loop
+        out = cancel_bug_loop(rid, base_dir=self.base)
+        self.assertFalse(out["ok"])
+        self.assertIn("terminal", out["error"].lower())
+        self.assertEqual(out["run"]["status"], "done")
 
-            cancel_bug_loop(rid, base_dir=self.base)
+    def test_cancel_idempotent_when_already_cancelled(self):
+        r = start_feature_loop(
+            feature_number=3,
+            feature_title="c",
+            size="trivial",
+            risk="low",
+            needs_media_approval=False,
+            use_live_budget=False,
+            base_dir=self.base,
+            record_ledger=False,
+        )
+        rid = r["run"]["id"]
+        first = cancel_feature_loop(rid, base_dir=self.base)
+        self.assertTrue(first["ok"])
+        stage_before = first["run"]["stage"]
+        second = cancel_feature_loop(rid, base_dir=self.base)
+        self.assertTrue(second["ok"])
+        self.assertEqual(second["run"]["status"], "cancelled")
+        self.assertEqual(second["run"]["stage"], stage_before)
+
+
+class TestUpdateGuards(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.base = Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_update_cannot_skip_to_merge_eligible(self):
+        r = start_feature_loop(
+            feature_number=10,
+            feature_title="jump",
+            size="trivial",
+            risk="low",
+            needs_media_approval=False,
+            use_live_budget=False,
+            base_dir=self.base,
+            record_ledger=False,
+        )
+        rid = r["run"]["id"]
+        bad = update_feature_loop(rid, stage="merge_eligible", base_dir=self.base)
+        self.assertFalse(bad["ok"])
+        adv = advance_feature_loop(rid, skip_media=True, base_dir=self.base)
+        self.assertTrue(adv["advanced"])
+        self.assertNotEqual(adv["to_stage"], "done")
+
+    def test_update_rejects_status_done_and_active_reactivation(self):
+        r = start_bug_loop(
+            bug_number=11,
+            bug_title="st",
+            size="large",
+            budget_remaining=10,
+            use_live_budget=False,
+            base_dir=self.base,
+            record_ledger=False,
+        )
+        rid = r["run"]["id"]
+        self.assertEqual(r["run"]["status"], "blocked")
+        active = update_bug_loop(rid, status="active", base_dir=self.base)
+        self.assertFalse(active["ok"])
+        un = unblock_bug_loop(rid, base_dir=self.base)
+        self.assertTrue(un["ok"])
 
 
 class TestBlockedUnblock(unittest.TestCase):
@@ -168,20 +260,83 @@ class TestBlockedUnblock(unittest.TestCase):
         self.assertEqual(out["run"]["status"], "active")
 
 
+class TestCliCancelJson(unittest.TestCase):
+    def test_feature_loop_cancel_json_no_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_dir = root / ".agentic" / "feature_loops"
+            loop_dir.mkdir(parents=True)
+            r = start_feature_loop(
+                feature_number=20,
+                feature_title="cli",
+                size="trivial",
+                risk="low",
+                needs_media_approval=False,
+                use_live_budget=False,
+                base_dir=loop_dir,
+                record_ledger=False,
+            )
+            rid = r["run"]["id"]
+            os.chdir(root)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["feature-loop", "--cancel", rid, "--json"])
+            payload = json.loads(out.getvalue().strip())
+            self.assertEqual(code, 0)
+            self.assertTrue(payload["ok"])
+            out2 = io.StringIO()
+            with redirect_stdout(out2):
+                code2 = main(["feature-loop", "--cancel", rid, "--json"])
+            payload2 = json.loads(out2.getvalue().strip())
+            self.assertEqual(code2, 0)
+            self.assertTrue(payload2["ok"])
+
+    def test_bug_loop_cancel_done_json_returns_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_dir = root / ".agentic" / "bug_loops"
+            loop_dir.mkdir(parents=True)
+            r = start_bug_loop(
+                bug_number=21,
+                bug_title="cli done",
+                risk="low",
+                use_live_budget=False,
+                base_dir=loop_dir,
+                record_ledger=False,
+            )
+            rid = r["run"]["id"]
+            for _ in range(15):
+                adv = advance_bug_loop(rid, base_dir=loop_dir)
+                if adv.get("to_stage") == "done":
+                    break
+            os.chdir(root)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["bug-loop", "--cancel", rid, "--json"])
+            payload = json.loads(out.getvalue().strip())
+            self.assertEqual(code, 1)
+            self.assertFalse(payload["ok"])
+            self.assertIn("error", payload)
+
+
 class TestSharedEngine(unittest.TestCase):
-    def test_feature_and_bug_delegates_to_one_engine(self):
+    def test_loop_wrappers_call_engine_next_stage(self):
+        from plate_core import work_loop_engine
         from plate_core.bug_loop import next_stage as bug_next
         from plate_core.feature_loop import next_stage as feature_next
-        from plate_core.work_loop_engine import next_stage as shared_next
 
-        self.assertEqual(
-            feature_next("docs_fragment", skip_media=True),
-            shared_next("docs_fragment", FEATURE_STAGES, skip_media=True),
-        )
-        self.assertEqual(
-            bug_next("babysit", skip_checkpoint=True),
-            shared_next("babysit", BUG_STAGES, skip_checkpoint=True),
-        )
+        with patch(
+            "plate_core.feature_loop.engine_next_stage",
+            wraps=work_loop_engine.next_stage,
+        ) as feature_mock:
+            feature_next("plan")
+            feature_mock.assert_called_once()
+        with patch(
+            "plate_core.bug_loop.engine_next_stage",
+            wraps=work_loop_engine.next_stage,
+        ) as bug_mock:
+            bug_next("plan")
+            bug_mock.assert_called_once()
 
 
 if __name__ == "__main__":
