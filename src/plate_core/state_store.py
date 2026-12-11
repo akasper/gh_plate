@@ -210,6 +210,7 @@ def locked_json(
     path: Path | str,
     *,
     missing_factory: Callable[[], dict[str, Any]] | None = None,
+    persist: list[bool] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Load (or create) a JSON object under an exclusive lock, then atomically persist."""
     target = Path(path)
@@ -235,6 +236,10 @@ def locked_json(
 
         yield data
 
+        should_persist = persist[0] if persist is not None else True
+        if not should_persist:
+            data.pop("__plate_dirty__", None)
+            return
         if data.pop("__plate_dirty__", True) is False:
             return
 

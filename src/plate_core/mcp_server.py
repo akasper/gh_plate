@@ -141,6 +141,7 @@ from .bug_loop import (
     list_bug_loops,
     run_bug_loop_tick,
     start_bug_loop,
+    unblock_bug_loop,
     update_bug_loop,
 )
 from .feature_loop import (
@@ -152,6 +153,7 @@ from .feature_loop import (
     list_feature_loops,
     run_feature_loop_tick,
     start_feature_loop,
+    unblock_feature_loop,
     update_feature_loop,
 )
 from .design_validation import (
@@ -1335,18 +1337,28 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
                 repo=args.get("repo"),
             )
         elif name == "plate_bug_loop_list":
-            payload = {
-                "runs": list_bug_loops(
-                    status=str(args.get("status") or "active"),
-                    limit=int(args.get("limit") or 50),
-                )
-            }
+            listed = list_bug_loops(
+                status=str(args.get("status") or "active"),
+                limit=int(args.get("limit") or 50),
+            )
+            payload = listed if isinstance(listed, dict) else {"runs": listed}
         elif name == "plate_bug_loop_get":
-            payload = {"run": get_bug_loop(str(args.get("run_id") or args.get("id") or ""))}
+            run = get_bug_loop(str(args.get("run_id") or args.get("id") or ""))
+            payload = (
+                {"store_corrupt": True, "error": run.get("error"), "run": None}
+                if isinstance(run, dict) and run.get("store_corrupt")
+                else {"run": run}
+            )
         elif name == "plate_bug_loop_cancel":
             payload = cancel_bug_loop(
                 str(args.get("run_id") or args.get("id") or ""),
                 note=str(args.get("note") or ""),
+            )
+        elif name == "plate_bug_loop_unblock":
+            payload = unblock_bug_loop(
+                str(args.get("run_id") or args.get("id") or ""),
+                note=str(args.get("note") or ""),
+                force=bool(args.get("force") or False),
             )
         elif name == "plate_bug_loop_update":
             payload = update_bug_loop(
@@ -1356,7 +1368,6 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
                 pr_number=args.get("pr_number") or args.get("pr"),
                 branch=args.get("branch"),
                 note=args.get("note"),
-                checkpoint_id=args.get("checkpoint_id"),
             )
         elif name == "plate_bug_loop_feed":
             payload = {"items": bug_loop_feed_items(limit=int(args.get("limit") or 10))}
@@ -1408,18 +1419,28 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
                 repo=args.get("repo"),
             )
         elif name == "plate_feature_loop_list":
-            payload = {
-                "runs": list_feature_loops(
-                    status=str(args.get("status") or "active"),
-                    limit=int(args.get("limit") or 50),
-                )
-            }
+            listed = list_feature_loops(
+                status=str(args.get("status") or "active"),
+                limit=int(args.get("limit") or 50),
+            )
+            payload = listed if isinstance(listed, dict) else {"runs": listed}
         elif name == "plate_feature_loop_get":
-            payload = {"run": get_feature_loop(str(args.get("run_id") or args.get("id") or ""))}
+            run = get_feature_loop(str(args.get("run_id") or args.get("id") or ""))
+            payload = (
+                {"store_corrupt": True, "error": run.get("error"), "run": None}
+                if isinstance(run, dict) and run.get("store_corrupt")
+                else {"run": run}
+            )
         elif name == "plate_feature_loop_cancel":
             payload = cancel_feature_loop(
                 str(args.get("run_id") or args.get("id") or ""),
                 note=str(args.get("note") or ""),
+            )
+        elif name == "plate_feature_loop_unblock":
+            payload = unblock_feature_loop(
+                str(args.get("run_id") or args.get("id") or ""),
+                note=str(args.get("note") or ""),
+                force=bool(args.get("force") or False),
             )
         elif name == "plate_feature_loop_update":
             payload = update_feature_loop(
@@ -1429,7 +1450,6 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
                 pr_number=args.get("pr_number") or args.get("pr"),
                 branch=args.get("branch"),
                 note=args.get("note"),
-                checkpoint_id=args.get("checkpoint_id"),
                 cost_estimate_tokens=args.get("cost_estimate_tokens"),
             )
         elif name == "plate_feature_loop_feed":
@@ -4158,18 +4178,32 @@ def run() -> None:
                                 },
                             },
                             {
-                                "name": "plate_bug_loop_update",
-                                "description": "Update bug loop fields (stage, pr, branch, checkpoint) (#638).",
+                                "name": "plate_bug_loop_unblock",
+                                "description": "Unblock a budget-blocked bug loop run after budget re-check (#1388).",
                                 "inputSchema": {
                                     "type": "object",
                                     "properties": {
                                         "run_id": {"type": "string"},
+                                        "id": {"type": "string"},
+                                        "note": {"type": "string"},
+                                        "force": {"type": "boolean"},
+                                    },
+                                    "required": ["run_id"],
+                                },
+                            },
+                            {
+                                "name": "plate_bug_loop_update",
+                                "description": "Update bug loop fields (stage, pr, branch, note) (#638). Checkpoints are engine-owned only.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "run_id": {"type": "string"},
+                                        "id": {"type": "string"},
                                         "stage": {"type": "string"},
                                         "status": {"type": "string"},
                                         "pr_number": {"type": "integer"},
                                         "branch": {"type": "string"},
                                         "note": {"type": "string"},
-                                        "checkpoint_id": {"type": "string"},
                                     },
                                     "required": ["run_id"],
                                 },
@@ -4288,18 +4322,32 @@ def run() -> None:
                                 },
                             },
                             {
-                                "name": "plate_feature_loop_update",
-                                "description": "Update Feature loop fields (#639).",
+                                "name": "plate_feature_loop_unblock",
+                                "description": "Unblock a budget-blocked Feature loop run after budget re-check (#1388).",
                                 "inputSchema": {
                                     "type": "object",
                                     "properties": {
                                         "run_id": {"type": "string"},
+                                        "id": {"type": "string"},
+                                        "note": {"type": "string"},
+                                        "force": {"type": "boolean"},
+                                    },
+                                    "required": ["run_id"],
+                                },
+                            },
+                            {
+                                "name": "plate_feature_loop_update",
+                                "description": "Update Feature loop fields (#639). Checkpoints are engine-owned only.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "run_id": {"type": "string"},
+                                        "id": {"type": "string"},
                                         "stage": {"type": "string"},
                                         "status": {"type": "string"},
                                         "pr_number": {"type": "integer"},
                                         "branch": {"type": "string"},
                                         "note": {"type": "string"},
-                                        "checkpoint_id": {"type": "string"},
                                         "cost_estimate_tokens": {"type": "integer"},
                                     },
                                     "required": ["run_id"],

@@ -3498,10 +3498,17 @@ def cmd_feature_loop(args: argparse.Namespace) -> int:
         return 0
 
     if getattr(args, "list", False):
-        rows = list_feature_loops(
+        listed = list_feature_loops(
             status=str(getattr(args, "status", None) or "active"),
             limit=int(getattr(args, "limit", 50) or 50),
         )
+        if isinstance(listed, dict):
+            if args.json:
+                print(json.dumps(listed))
+                return 1
+            print(listed.get("error") or "store corrupt", file=sys.stderr)
+            return 1
+        rows = listed
         if args.json:
             print(json.dumps({"runs": rows}))
             return 0
@@ -3514,6 +3521,12 @@ def cmd_feature_loop(args: argparse.Namespace) -> int:
 
     if getattr(args, "get", None):
         r = get_feature_loop(str(args.get))
+        if isinstance(r, dict) and r.get("store_corrupt"):
+            if args.json:
+                print(json.dumps({"store_corrupt": True, "error": r.get("error"), "run": None}))
+                return 1
+            print(r.get("error") or "store corrupt", file=sys.stderr)
+            return 1
         if args.json:
             print(json.dumps({"run": r}))
             return 0 if r else 1
@@ -3563,6 +3576,20 @@ def cmd_feature_loop(args: argparse.Namespace) -> int:
         print(f"cancel ok={out.get('ok')}")
         return 0 if out.get("ok") else 1
 
+    if getattr(args, "unblock", None):
+        from plate_core.feature_loop import unblock_feature_loop
+
+        out = unblock_feature_loop(
+            str(args.unblock),
+            note=getattr(args, "note", None) or "",
+            force=bool(getattr(args, "force", False)),
+        )
+        if args.json:
+            print(json.dumps(out))
+            return 0 if out.get("ok") else 1
+        print(f"unblock ok={out.get('ok')}")
+        return 0 if out.get("ok") else 1
+
     if getattr(args, "feed", False):
         rows = feature_loop_feed_items(limit=int(getattr(args, "limit", 10) or 10))
         if args.json:
@@ -3604,7 +3631,17 @@ def cmd_feature_loop(args: argparse.Namespace) -> int:
 def cmd_bug_loop(args: argparse.Namespace) -> int:
     """Autonomous bug resolution loop orchestration (#638)."""
     if getattr(args, "list", False):
-        rows = list_bug_loops(status=str(getattr(args, "status", None) or "active"), limit=int(getattr(args, "limit", 50) or 50))
+        listed = list_bug_loops(
+            status=str(getattr(args, "status", None) or "active"),
+            limit=int(getattr(args, "limit", 50) or 50),
+        )
+        if isinstance(listed, dict):
+            if args.json:
+                print(json.dumps(listed))
+                return 1
+            print(listed.get("error") or "store corrupt", file=sys.stderr)
+            return 1
+        rows = listed
         if args.json:
             print(json.dumps({"runs": rows}))
             return 0
@@ -3614,6 +3651,12 @@ def cmd_bug_loop(args: argparse.Namespace) -> int:
 
     if getattr(args, "get", None):
         r = get_bug_loop(str(args.get))
+        if isinstance(r, dict) and r.get("store_corrupt"):
+            if args.json:
+                print(json.dumps({"store_corrupt": True, "error": r.get("error"), "run": None}))
+                return 1
+            print(r.get("error") or "store corrupt", file=sys.stderr)
+            return 1
         if args.json:
             print(json.dumps({"run": r}))
             return 0 if r else 1
@@ -3657,6 +3700,20 @@ def cmd_bug_loop(args: argparse.Namespace) -> int:
             print(json.dumps(out))
             return 0 if out.get("ok") else 1
         print(f"cancel ok={out.get('ok')}")
+        return 0 if out.get("ok") else 1
+
+    if getattr(args, "unblock", None):
+        from plate_core.bug_loop import unblock_bug_loop
+
+        out = unblock_bug_loop(
+            str(args.unblock),
+            note=getattr(args, "note", None) or "",
+            force=bool(getattr(args, "force", False)),
+        )
+        if args.json:
+            print(json.dumps(out))
+            return 0 if out.get("ok") else 1
+        print(f"unblock ok={out.get('ok')}")
         return 0 if out.get("ok") else 1
 
     if getattr(args, "feed", False):
@@ -6350,6 +6407,16 @@ def build_parser() -> argparse.ArgumentParser:
     featloop.add_argument("--advance", metavar="RUN_ID")
     featloop.add_argument("--tick", metavar="RUN_ID")
     featloop.add_argument("--cancel", metavar="RUN_ID")
+    featloop.add_argument(
+        "--unblock",
+        metavar="RUN_ID",
+        help="Unblock a budget-blocked run after re-checking budget (blocked→active)",
+    )
+    featloop.add_argument(
+        "--force",
+        action="store_true",
+        help="With --unblock: skip budget re-check (not recommended)",
+    )
     featloop.add_argument("--feed", action="store_true")
     featloop.add_argument("--apply", action="store_true")
     featloop.add_argument("--fetch-gates", dest="fetch_gates", action="store_true")
@@ -6397,6 +6464,16 @@ def build_parser() -> argparse.ArgumentParser:
     bugloop.add_argument("--advance", metavar="RUN_ID")
     bugloop.add_argument("--tick", metavar="RUN_ID")
     bugloop.add_argument("--cancel", metavar="RUN_ID")
+    bugloop.add_argument(
+        "--unblock",
+        metavar="RUN_ID",
+        help="Unblock a budget-blocked run after re-checking budget (blocked→active)",
+    )
+    bugloop.add_argument(
+        "--force",
+        action="store_true",
+        help="With --unblock: skip budget re-check (not recommended)",
+    )
     bugloop.add_argument("--feed", action="store_true")
     bugloop.add_argument("--apply", action="store_true", help="With --tick: allow auto-advance when gates clean")
     bugloop.add_argument("--fetch-gates", dest="fetch_gates", action="store_true")

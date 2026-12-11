@@ -358,13 +358,15 @@ class TestLifecycle(unittest.TestCase):
             feature_title="API break",
             risk="high",
             labels=["Feature", "need:human-review"],
+            pr_number=1,
+            needs_media_approval=False,
             use_live_budget=False,
             base_dir=self.base,
             record_ledger=False,
         )
         self.assertTrue(r["run"]["requires_human"])
         rid = r["run"]["id"]
-        update_feature_loop(rid, stage="babysit", pr_number=1, base_dir=self.base)
+        self.assertEqual(r["run"]["stage"], "babysit")
         out = advance_feature_loop(rid, base_dir=self.base)
         self.assertEqual(out["to_stage"], "human_checkpoint")
         # #648 bridge: auto-open durable checkpoint + packet decide options

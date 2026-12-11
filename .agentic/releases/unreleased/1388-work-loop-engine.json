@@ -1,0 +1,19 @@
+{
+  "slug": "1388-work-loop-engine",
+  "change_type": "hardening",
+  "surface": "plate_core feature_loop / bug_loop stage machines",
+  "summary": "Table-driven work_loop_engine shares FEATURE_STAGES and BUG_STAGES; terminal runs are immutable, unknown stages are rejected, budget-blocked runs unblock to active, and cancel no longer overwrites stage on done runs.",
+  "migration_impact": "Hand-edited runs.json with stage blocked or cancelled should use run status only; use unblock_feature_loop / unblock_bug_loop to recover budget-blocked starts.",
+  "migration_guidance": [
+    "1. If a run used stage cancelled, set status cancelled and restore a real pipeline stage before advancing.",
+    "2. After a budget-blocked start, call unblock_*_loop instead of editing runs.json to flip status to active."
+  ],
+  "agent_notes": "Public next_stage() raises InvalidStage for unknown stages. Cancel leaves stage at the last pipeline position while status becomes cancelled (feed/PM should read status). CLI/MCP expose --unblock and plate_*_loop_unblock for budget-blocked runs. Legacy stage cancelled/blocked values are repaired on load; atomic locked runs.json writes deferred.",
+  "breaking": false,
+  "links": ["#1388", "#1383"],
+  "verification": [
+    "tests/test_work_loop_engine.py",
+    "tests/test_feature_loop.py",
+    "tests/test_bug_loop.py"
+  ]
+}

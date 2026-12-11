@@ -15,26 +15,48 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
+
+from .state_store import CorruptStateError, IllegalTransition, clear_save_refusal, locked_json
+from .work_loop_engine import (
+    BUG_STAGES,
+    InvalidRunStatus,
+    InvalidStage,
+    InvalidStageTransition,
+    RunNotActive,
+    RunNotBlocked,
+    TerminalRun,
+    WorkLoopError,
+    advance_run_stage,
+    apply_cancel_run,
+    apply_rewind_checkpoint_invalidation,
+    assert_run_active_for_advance,
+    assert_run_mutable,
+    budget_still_blocks_run,
+    checkpoint_belongs_to_run,
+    run_checkpoint_is_active,
+    supersede_run_checkpoint,
+    find_run_in_store,
+    initial_run_status,
+    next_stage as engine_next_stage,
+    repair_legacy_run,
+    stage_names,
+    stage_names_with_guard,
+    transition_run_status,
+    unblock_run,
+    validate_update_stage,
+    validate_update_status,
+    validate_stage,
+)
 
 BUG_LOOP_DIR = Path(".agentic/bug_loops")
 RUNS_FILE = "runs.json"
+STORE_ERROR_KEY = "store_error"
 MARKER_BEGIN = "<!-- PLATE-BUG-LOOP:BEGIN -->"
 MARKER_END = "<!-- PLATE-BUG-LOOP:END -->"
 
-STAGES = (
-    "plan",
-    "open_pr_draft",
-    "add_failing_test",
-    "implement_fix",
-    "ready_for_review",
-    "babysit",
-    "human_checkpoint",
-    "merge_eligible",
-    "done",
-    "blocked",
-    "cancelled",
-)
+STAGES = stage_names(BUG_STAGES)
+_GATE_EXIT_STAGES = stage_names_with_guard(BUG_STAGES, "babysit_gates")
 
 # Stage → agent packet prompt
 STAGE_PROMPTS: dict[str, str] = {
@@ -115,23 +137,78 @@ def _load(base: Path | None = None) -> dict[str, Any]:
     if not path.exists():
         return {"version": 1, "runs": []}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return {"version": 1, "runs": []}
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {"version": 1, "runs": [], STORE_ERROR_KEY: f"cannot read state at {path}: {exc}"}
+    if not text.strip():
+        return {"version": 1, "runs": [], STORE_ERROR_KEY: f"empty or torn JSON at {path}"}
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return {
+            "version": 1,
+            "runs": [],
+            STORE_ERROR_KEY: f"corrupt JSON at {path}: {exc}",
+        }
+    if not isinstance(data, dict):
+        return {"version": 1, "runs": [], STORE_ERROR_KEY: f"expected JSON object at {path}"}
+    clear_save_refusal(path)
+    data.setdefault("version", 1)
+    data.setdefault("runs", [])
+    if not isinstance(data["runs"], list):
+        data["runs"] = []
+    for row in data["runs"]:
+        if isinstance(row, dict):
+            repair_legacy_run(row, BUG_STAGES)
+    return data
+
+
+_T = TypeVar("_T")
+
+
+def _repair_store_rows(data: dict[str, Any]) -> None:
+    for row in data.get("runs") or []:
+        if isinstance(row, dict):
+            repair_legacy_run(row, BUG_STAGES)
+
+
+def _store_fingerprint(data: dict[str, Any]) -> str:
+    return json.dumps(data, sort_keys=True, default=str)
+
+
+def _mutate_store(
+    base: Path | None,
+    fn: Callable[[dict[str, Any]], _T],
+) -> _T:
+    """Load, repair, mutate, and persist under one exclusive lock."""
+    path = _store_path(base)
+    persist = [False]
+
+    def _missing() -> dict[str, Any]:
+        return {"version": 1, "runs": []}
+
+    with locked_json(path, missing_factory=_missing, persist=persist) as data:
         data.setdefault("version", 1)
         data.setdefault("runs", [])
         if not isinstance(data["runs"], list):
             data["runs"] = []
-        return data
-    except (OSError, json.JSONDecodeError):
-        return {"version": 1, "runs": []}
+        _repair_store_rows(data)
+        before = _store_fingerprint(data)
+        result = fn(data)
+        persist[0] = _store_fingerprint(data) != before
+        return result
 
 
 def _save(data: dict[str, Any], base: Path | None = None) -> Path:
-    path = _store_path(base)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return path
+    """Persist a full store snapshot (prefer ``_mutate_store`` for read-modify-write)."""
+
+    def _write(locked: dict[str, Any]) -> None:
+        locked.clear()
+        locked.update(data)
+        _repair_store_rows(locked)
+
+    _mutate_store(base, _write)
+    return _store_path(base)
 
 
 def render_bug_loop_marker(payload: dict[str, Any]) -> str:
@@ -139,24 +216,7 @@ def render_bug_loop_marker(payload: dict[str, Any]) -> str:
 
 
 def next_stage(current: str, *, skip_checkpoint: bool = False) -> str:
-    order = [
-        "plan",
-        "open_pr_draft",
-        "add_failing_test",
-        "implement_fix",
-        "ready_for_review",
-        "babysit",
-        "human_checkpoint",
-        "merge_eligible",
-        "done",
-    ]
-    if current not in order:
-        return "plan"
-    i = order.index(current)
-    nxt = order[min(i + 1, len(order) - 1)]
-    if skip_checkpoint and nxt == "human_checkpoint":
-        return "merge_eligible"
-    return nxt
+    return engine_next_stage(current, BUG_STAGES, skip_checkpoint=skip_checkpoint)
 
 
 def assess_human_required(
@@ -380,7 +440,7 @@ def start_bug_loop(
         bug_number=bug_number,
         bug_title=title,
         stage=stage,
-        status="blocked" if blocked else "active",
+        status=initial_run_status(blocked=blocked),
         pr_number=pr_number,
         branch=branch or (f"bug/{bug_number}-fix" if bug_number else None),
         risk=(risk or "medium").lower(),
@@ -409,9 +469,13 @@ def start_bug_loop(
             ),
         },
     )
-    data = _load(base_dir)
-    data["runs"].append(run.to_dict())
-    _save(data, base_dir)
+    try:
+        def _append(data: dict[str, Any]) -> None:
+            data["runs"].append(run.to_dict())
+
+        _mutate_store(base_dir, _append)
+    except CorruptStateError as exc:
+        return {"ok": False, "error": str(exc), "store_corrupt": True}
     out: dict[str, Any] = {
         "ok": not blocked,
         "run": run.to_dict(),
@@ -470,7 +534,10 @@ def start_bug_loop(
 
 
 def get_bug_loop(run_id: str, *, base_dir: Path | None = None) -> dict[str, Any] | None:
-    for r in _load(base_dir).get("runs") or []:
+    data = _load(base_dir)
+    if data.get(STORE_ERROR_KEY):
+        return {"store_corrupt": True, "error": str(data.get(STORE_ERROR_KEY))}
+    for r in data.get("runs") or []:
         if r.get("id") == run_id:
             return r
         if run_id.isdigit() and r.get("bug_number") == int(run_id) and r.get("status") == "active":
@@ -483,13 +550,22 @@ def list_bug_loops(
     status: str = "active",
     limit: int = 50,
     base_dir: Path | None = None,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | dict[str, Any]:
+    data = _load(base_dir)
+    store_error = data.get(STORE_ERROR_KEY)
     out = []
-    for r in _load(base_dir).get("runs") or []:
+    for r in data.get("runs") or []:
         if status and status != "all" and r.get("status") != status:
             continue
         out.append(r)
-    return out[: max(1, int(limit or 50))]
+    rows = out[: max(1, int(limit or 50))]
+    if store_error:
+        return {
+            "runs": rows,
+            "store_corrupt": True,
+            "error": str(store_error),
+        }
+    return rows
 
 
 def update_bug_loop(
@@ -500,36 +576,103 @@ def update_bug_loop(
     pr_number: int | None = None,
     branch: str | None = None,
     note: str | None = None,
-    checkpoint_id: str | None = None,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    data = _load(base_dir)
-    found = None
-    for r in data["runs"]:
-        if r.get("id") == run_id:
-            found = r
-            break
+    try:
+
+        def _apply(data: dict[str, Any]) -> dict[str, Any]:
+            return _update_bug_loop_in_store(
+                data,
+                run_id,
+                stage=stage,
+                status=status,
+                pr_number=pr_number,
+                branch=branch,
+                note=note,
+                base_dir=base_dir,
+            )
+
+        return _mutate_store(base_dir, _apply)
+    except CorruptStateError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _update_bug_loop_in_store(
+    data: dict[str, Any],
+    run_id: str,
+    *,
+    stage: str | None = None,
+    status: str | None = None,
+    pr_number: int | None = None,
+    branch: str | None = None,
+    note: str | None = None,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    found = find_run_in_store(data, run_id)
     if not found:
         return {"ok": False, "error": f"run not found: {run_id}"}
+    mutating = any(
+        [
+            stage,
+            status,
+            pr_number is not None,
+            branch is not None,
+            note,
+        ]
+    )
+    if mutating:
+        try:
+            assert_run_mutable(found)
+        except TerminalRun as exc:
+            return {"ok": False, "error": str(exc), "run": found}
     if stage:
-        if stage not in STAGES:
-            return {"ok": False, "error": f"invalid stage: {stage}"}
-        found["stage"] = stage
-        found.setdefault("history", []).append(
-            {"ts": _now(), "stage": stage, "event": "set_stage"}
-        )
+        cur = str(found.get("stage") or "plan")
+        try:
+            validate_update_stage(cur, stage, BUG_STAGES)
+        except (InvalidStage, InvalidStageTransition) as exc:
+            return {"ok": False, "error": str(exc), "run": found}
+        if stage != cur:
+            cleared = apply_rewind_checkpoint_invalidation(
+                found,
+                from_stage=cur,
+                to_stage=stage,
+                stages=BUG_STAGES,
+                checkpoint_base_dir=_checkpoint_base(base_dir),
+            )
+            found["stage"] = stage
+            found.setdefault("history", []).append(
+                {"ts": _now(), "stage": stage, "event": "set_stage"}
+            )
+            if cleared:
+                found.setdefault("history", []).append(
+                    {
+                        "ts": _now(),
+                        "stage": stage,
+                        "event": "checkpoint_cleared",
+                        "checkpoint_id": cleared,
+                        "reason": "stage_rewind",
+                    }
+                )
     if status:
-        found["status"] = status
+        try:
+            validate_update_status(status)
+        except InvalidRunStatus as exc:
+            return {"ok": False, "error": str(exc), "run": found}
+        if status == "blocked":
+            try:
+                if str(found.get("status") or "") != "blocked":
+                    transition_run_status(found, "block")
+            except (WorkLoopError, IllegalTransition) as exc:
+                return {"ok": False, "error": str(exc), "run": found}
+        else:
+            found["status"] = status
     if pr_number is not None:
         found["pr_number"] = pr_number
     if branch is not None:
         found["branch"] = branch
-    if checkpoint_id is not None:
-        found["checkpoint_id"] = checkpoint_id
     if note:
         found.setdefault("notes", []).append(note)
     found["updated_at"] = _now()
-    _save(data, base_dir)
     return {"ok": True, "run": found, "packet": stage_packet(found)}
 
 
@@ -542,7 +685,11 @@ def _checkpoint_base(base_dir: Path | None) -> Path | None:
 
 def _open_human_checkpoint_for_run(found: dict[str, Any], *, base_dir: Path | None) -> dict[str, Any] | None:
     """Create a durable #648 checkpoint when entering human_checkpoint (once)."""
-    if found.get("checkpoint_id"):
+    cid = found.get("checkpoint_id")
+    if cid and not run_checkpoint_is_active(found, str(cid)):
+        supersede_run_checkpoint(found, str(cid))
+        cid = None
+    if cid and run_checkpoint_is_active(found, str(cid)):
         return None
     try:
         from .checkpoint import create_checkpoint
@@ -592,7 +739,11 @@ def _human_checkpoint_blocks_advance(
     """If at human_checkpoint without approved #648, return a blocked advance payload."""
     if force_skip_checkpoint:
         return None
+    cp_base = _checkpoint_base(base_dir)
     cid = found.get("checkpoint_id")
+    if cid and not run_checkpoint_is_active(found, str(cid)):
+        supersede_run_checkpoint(found, str(cid))
+        cid = None
     if not cid:
         # Ensure a checkpoint exists before leaving this stage
         _open_human_checkpoint_for_run(found, base_dir=base_dir)
@@ -602,6 +753,20 @@ def _human_checkpoint_blocks_advance(
             "ok": True,
             "advanced": False,
             "reason": "human_checkpoint requires a #648 checkpoint_id",
+            "run": found,
+            "packet": stage_packet(found),
+        }
+    if not run_checkpoint_is_active(found, str(cid)) or not checkpoint_belongs_to_run(
+        found,
+        str(cid),
+        base_dir=cp_base,
+        action_kind="bug_loop_merge",
+    ):
+        supersede_run_checkpoint(found, str(cid))
+        return {
+            "ok": True,
+            "advanced": False,
+            "reason": "checkpoint superseded or not bound to this run; open a fresh checkpoint",
             "run": found,
             "packet": stage_packet(found),
         }
@@ -618,9 +783,22 @@ def _human_checkpoint_blocks_advance(
     gate = checkpoint_approval_for_gate(
         str(cid),
         action_kind="bug_loop_merge",
-        base_dir=_checkpoint_base(base_dir),
+        base_dir=cp_base,
     )
     if gate.get("approved"):
+        if not run_checkpoint_is_active(found, str(cid)) or not checkpoint_belongs_to_run(
+            found,
+            str(cid),
+            base_dir=cp_base,
+            action_kind="bug_loop_merge",
+        ):
+            return {
+                "ok": True,
+                "advanced": False,
+                "reason": "approved checkpoint is superseded or not bound to this run",
+                "run": found,
+                "packet": stage_packet(found),
+            }
         return None
     return {
         "ok": True,
@@ -645,16 +823,43 @@ def advance_bug_loop(
     gates: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Advance one stage with optional gate checks at babysit/merge."""
-    data = _load(base_dir)
-    found = None
-    for r in data["runs"]:
-        if r.get("id") == run_id:
-            found = r
-            break
+    try:
+
+        def _apply(data: dict[str, Any]) -> dict[str, Any]:
+            return _advance_bug_loop_in_store(
+                data,
+                run_id,
+                pr_number=pr_number,
+                branch=branch,
+                note=note,
+                force_skip_checkpoint=force_skip_checkpoint,
+                base_dir=base_dir,
+                gates=gates,
+            )
+
+        return _mutate_store(base_dir, _apply)
+    except CorruptStateError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _advance_bug_loop_in_store(
+    data: dict[str, Any],
+    run_id: str,
+    *,
+    pr_number: int | None = None,
+    branch: str | None = None,
+    note: str | None = None,
+    force_skip_checkpoint: bool = False,
+    base_dir: Path | None = None,
+    gates: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    found = find_run_in_store(data, run_id)
     if not found:
         return {"ok": False, "error": f"run not found: {run_id}"}
-    if found.get("status") not in ("active",):
-        return {"ok": False, "error": f"run not active: {found.get('status')}", "run": found}
+    try:
+        assert_run_active_for_advance(found)
+    except RunNotActive as exc:
+        return {"ok": False, "error": str(exc), "run": found}
 
     if pr_number is not None:
         found["pr_number"] = pr_number
@@ -664,8 +869,11 @@ def advance_bug_loop(
         found.setdefault("notes", []).append(note)
 
     cur = str(found.get("stage") or "plan")
-    # Gate: cannot leave babysit / merge_eligible if gates say not clean (when provided)
-    if cur in ("babysit", "merge_eligible") and gates is not None:
+    try:
+        validate_stage(cur, BUG_STAGES)
+    except InvalidStage as exc:
+        return {"ok": False, "error": str(exc), "run": found}
+    if cur in _GATE_EXIT_STAGES and gates is not None:
         from .pr_babysit import evaluate_babysit_gates
 
         gate = evaluate_babysit_gates(gates)
@@ -674,7 +882,6 @@ def advance_bug_loop(
             found.setdefault("notes", []).append(f"babysit gate: {reason}")
             found["updated_at"] = _now()
             found["last_gate_checks"] = gate.get("checks") or {}
-            _save(data, base_dir)
             return {
                 "ok": True,
                 "advanced": False,
@@ -691,30 +898,22 @@ def advance_bug_loop(
         )
         if blocked is not None:
             found["updated_at"] = _now()
-            _save(data, base_dir)
             blocked["run"] = found
             blocked["packet"] = stage_packet(found)
             return blocked
 
     skip_cp = force_skip_checkpoint or not found.get("requires_human")
-    # When leaving babysit, go to human_checkpoint if required
-    if cur == "babysit" and found.get("requires_human") and not force_skip_checkpoint:
-        nxt = "human_checkpoint"
-    else:
-        nxt = next_stage(cur, skip_checkpoint=skip_cp)
+    nxt = next_stage(cur, skip_checkpoint=skip_cp)
 
     opened_cp = None
     if nxt == "human_checkpoint":
         opened_cp = _open_human_checkpoint_for_run(found, base_dir=base_dir)
 
-    found["stage"] = nxt
-    if nxt == "done":
-        found["status"] = "done"
+    advance_run_stage(found, BUG_STAGES, nxt)
     found.setdefault("history", []).append(
         {"ts": _now(), "stage": nxt, "event": "advanced", "from": cur}
     )
     found["updated_at"] = _now()
-    _save(data, base_dir)
     out: dict[str, Any] = {
         "ok": True,
         "advanced": True,
@@ -785,7 +984,142 @@ def run_bug_loop_tick(
 
 
 def cancel_bug_loop(run_id: str, *, note: str = "", base_dir: Path | None = None) -> dict[str, Any]:
-    return update_bug_loop(run_id, status="cancelled", stage="cancelled", note=note or "cancelled", base_dir=base_dir)
+    existing = get_bug_loop(run_id, base_dir=base_dir)
+    if existing and str(existing.get("status") or "") == "cancelled":
+        return {"ok": True, "run": existing, "packet": stage_packet(existing)}
+    try:
+
+        def _apply(data: dict[str, Any]) -> dict[str, Any]:
+            found = find_run_in_store(data, run_id)
+            if not found:
+                return {"ok": False, "error": f"run not found: {run_id}"}
+            try:
+                changed = apply_cancel_run(found)
+            except (TerminalRun, WorkLoopError, IllegalTransition) as exc:
+                return {"ok": False, "error": str(exc), "run": found}
+            if not changed:
+                return {"ok": True, "run": found, "packet": stage_packet(found)}
+            found.setdefault("notes", []).append(note or "cancelled")
+            found.setdefault("history", []).append(
+                {"ts": _now(), "stage": found.get("stage"), "event": "cancelled"}
+            )
+            found["updated_at"] = _now()
+            return {"ok": True, "run": found, "packet": stage_packet(found)}
+
+        return _mutate_store(base_dir, _apply)
+    except CorruptStateError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def unblock_bug_loop(
+    run_id: str,
+    *,
+    note: str = "",
+    base_dir: Path | None = None,
+    budget_base_dir: Path | None = None,
+    use_live_budget: bool = True,
+    record_ledger: bool = True,
+    force: bool = False,
+) -> dict[str, Any]:
+    if budget_base_dir is None and base_dir is not None:
+        budget_base_dir = Path(base_dir) / "budget"
+
+    def _apply(data: dict[str, Any]) -> dict[str, Any]:
+        found = find_run_in_store(data, run_id)
+        if not found:
+            return {"ok": False, "error": f"run not found: {run_id}"}
+        st = str(found.get("status") or "")
+        if st != "blocked":
+            rid = str(found.get("id") or "")
+            return {"ok": False, "error": str(RunNotBlocked(rid, st)), "run": found}
+        if not force:
+            still_blocked, reason = budget_still_blocks_run(
+                found, budget_base_dir=budget_base_dir, use_live_budget=use_live_budget
+            )
+            if still_blocked:
+                return {
+                    "ok": False,
+                    "error": reason or "budget still blocks unblock",
+                    "run": found,
+                    "blocked": True,
+                }
+        unblock_run(found)
+        if note:
+            found.setdefault("notes", []).append(note)
+        hist: dict[str, Any] = {
+            "ts": _now(),
+            "stage": found.get("stage"),
+            "event": "unblocked",
+        }
+        if force:
+            hist["forced"] = True
+        found.setdefault("history", []).append(hist)
+        found["updated_at"] = _now()
+        return {"ok": True, "run": found, "packet": stage_packet(found), "_force": force}
+
+    try:
+        out = _mutate_store(base_dir, _apply)
+    except CorruptStateError as exc:
+        return {"ok": False, "error": str(exc)}
+    if not out.get("ok"):
+        return out
+    force_unblock = bool(out.pop("_force", False))
+    found = out["run"]
+    out["forced"] = force_unblock
+    tok = int(found.get("cost_estimate_tokens") or 0)
+    try:
+        from .autonomy import apply_live_budget_charge, record_budget_spend
+
+        if use_live_budget:
+            apply_live_budget_charge(
+                out,
+                tokens=tok,
+                use_live_budget=True,
+                action_kind="bug_loop_unblock",
+                reason=f"unblock_bug_loop:{found.get('id')}",
+                base_dir=budget_base_dir,
+            )
+        elif budget_base_dir is not None and tok > 0:
+            charge = record_budget_spend(
+                tok,
+                base_dir=budget_base_dir,
+                reason=f"unblock_bug_loop:{found.get('id')}",
+                action_kind="bug_loop_unblock",
+            )
+            out["budget_charge"] = charge
+    except Exception:
+        pass
+    if record_ledger:
+        try:
+            from .ledger import record_decision
+
+            ledger_base = Path(base_dir) / "ledger" if base_dir is not None else None
+            bug_n = found.get("bug_number")
+            title = str(found.get("bug_title") or "")
+            rec = record_decision(
+                action_kind="bug_loop_unblock",
+                decision="proceed",
+                reason=f"unblock bug loop for #{bug_n}: {title[:80]}",
+                sources=["bug_loop", "#1388", "#634"],
+                risk_tolerance=(found.get("metadata") or {}).get("risk_tolerance", "medium"),
+                impact=str(found.get("risk") or "medium"),
+                related_issue=int(bug_n) if bug_n is not None else None,
+                related_pr=found.get("pr_number"),
+                cost_estimate_tokens=found.get("cost_estimate_tokens"),
+                actor="bug_loop",
+                metadata={"run_id": found.get("id"), "forced": force_unblock},
+                base_dir=ledger_base,
+            )
+            out["ledger_id"] = rec.get("id") if isinstance(rec, dict) else None
+        except Exception:
+            pass
+    return out
+
+
+def _runs_from_list_result(listed: list[dict[str, Any]] | dict[str, Any]) -> list[dict[str, Any]]:
+    if isinstance(listed, dict):
+        return list(listed.get("runs") or [])
+    return listed
 
 
 def bug_loop_feed_items(
@@ -794,7 +1128,9 @@ def bug_loop_feed_items(
     base_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     items = []
-    for r in list_bug_loops(status="active", limit=limit, base_dir=base_dir):
+    for r in _runs_from_list_result(
+        list_bug_loops(status="active", limit=limit, base_dir=base_dir)
+    ):
         pkt = stage_packet(r)
         items.append(
             {

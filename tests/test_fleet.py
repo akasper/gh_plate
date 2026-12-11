@@ -397,7 +397,11 @@ class TestBudgetAndPlan(unittest.TestCase):
                     (acc["handoff"].get("context") or {}).get("loop_run_id"),
                     disp.get("run_id"),
                 )
-                loops = list_feature_loops(status="active", base_dir=feat_dir)
+                from plate_core.feature_loop import _runs_from_list_result
+
+                loops = _runs_from_list_result(
+                    list_feature_loops(status="active", base_dir=feat_dir)
+                )
                 self.assertTrue(any(r.get("id") == disp.get("run_id") for r in loops))
             finally:
                 os.chdir(orig_cwd)

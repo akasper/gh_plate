@@ -736,9 +736,11 @@ class TestPMCycle(unittest.TestCase):
             self.assertGreaterEqual(len(rep.get("loop_dispatches") or []), 1)
             self.assertEqual(asg.get("loop_kind"), "feature")
             self.assertTrue(asg.get("loop_run_id"))
-            from plate_core.feature_loop import list_feature_loops
+            from plate_core.feature_loop import _runs_from_list_result, list_feature_loops
 
-            loops = list_feature_loops(status="active", base_dir=feat_dir)
+            loops = _runs_from_list_result(
+                list_feature_loops(status="active", base_dir=feat_dir)
+            )
             self.assertTrue(any(r.get("id") == asg["loop_run_id"] for r in loops))
 
     def test_dispatch_loop_from_assignment_bugfix(self):
@@ -840,7 +842,7 @@ class TestPMCycle(unittest.TestCase):
             self.assertEqual(pm._assignments[0]["loop_stage"], "approved")
 
     def test_tick_delegated_loops_completes_when_done(self):
-        from plate_core.bug_loop import start_bug_loop, update_bug_loop
+        from plate_core.bug_loop import start_bug_loop
         from plate_core.pm import ProjectManager
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -855,7 +857,12 @@ class TestPMCycle(unittest.TestCase):
                 record_ledger=False,
             )
             rid = started["run"]["id"]
-            update_bug_loop(rid, stage="done", status="done", base_dir=bdir)
+            from plate_core.bug_loop import advance_bug_loop
+
+            for _ in range(15):
+                adv = advance_bug_loop(rid, base_dir=bdir)
+                if adv.get("to_stage") == "done":
+                    break
             pm = ProjectManager(
                 repo=None,
                 state_dir=pm_dir,

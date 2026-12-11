@@ -232,6 +232,31 @@ def list_open_checkpoints(*, base_dir: Path | None = None, limit: int = 50) -> l
     ]
 
 
+def supersede_checkpoint(
+    checkpoint_id: str,
+    *,
+    reason: str = "superseded",
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Invalidate a checkpoint in durable storage (including prior approvals)."""
+    rec_dict = get_checkpoint(checkpoint_id, base_dir=base_dir)
+    if not rec_dict:
+        return {"ok": False, "error": f"checkpoint not found: {checkpoint_id}"}
+    path = Path(rec_dict["path"])
+    rec = CheckpointRecord.from_dict(rec_dict)
+    rec.status = CheckpointStatus.CANCELLED.value
+    rec.decided_by = rec.decided_by or "work_loop"
+    rec.decision_note = (reason or "superseded").strip()
+    rec.updated_at = _now()
+    rec.pause_autonomy = False
+    rec.resume_hint = f"superseded; do not proceed ({rec.decision_note})"
+    path.write_text(json.dumps(rec.to_dict(), indent=2) + "\n", encoding="utf-8")
+    out = rec.to_dict()
+    out["ok"] = True
+    out["path"] = str(path)
+    return out
+
+
 def decide_checkpoint(
     checkpoint_id: str,
     decision: str,

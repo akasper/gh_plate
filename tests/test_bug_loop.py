@@ -82,17 +82,16 @@ class TestRunLifecycle(unittest.TestCase):
             bug_title="Auth bug",
             risk="high",
             labels=["Bug", "need:human-review"],
+            pr_number=100,
             use_live_budget=False,
             base_dir=self.base,
             record_ledger=False,
         )
         self.assertTrue(r["run"]["requires_human"])
         rid = r["run"]["id"]
-        # jump to babysit then advance
-        from plate_core.bug_loop import update_bug_loop
         from plate_core.checkpoint import decide_checkpoint
 
-        update_bug_loop(rid, stage="babysit", pr_number=100, base_dir=self.base)
+        self.assertEqual(r["run"]["stage"], "babysit")
         out = advance_bug_loop(rid, base_dir=self.base)
         self.assertEqual(out["to_stage"], "human_checkpoint")
         # #648 bridge: entering human_checkpoint auto-opens a durable checkpoint
