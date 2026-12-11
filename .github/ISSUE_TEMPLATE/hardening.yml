@@ -1,5 +1,5 @@
 name: Hardening
-description: Standalone tests, CI reliability, isolation, or safety work that adds no product capability.
+description: "Standalone tests, CI reliability, isolation, or safety work that adds no product capability."
 title: "[Hardening]: "
 labels:
   - Hardening
@@ -46,8 +46,9 @@ body:
     attributes:
       label: Release fragment
       description: >-
-        Hardening PRs require a fragment under `.agentic/releases/unreleased/<slug>.json`
-        with change_type "hardening".
+        Add a new fragment under `.agentic/releases/unreleased/<slug>.json` with
+        change_type "hardening" (not epic-* folders; the JSON file must be newly
+        added in your PR).
     validations:
       required: true
   - type: textarea

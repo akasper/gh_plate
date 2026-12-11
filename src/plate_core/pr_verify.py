@@ -5,10 +5,13 @@ Read-only: reports pass/fail per check; never merges or mutates GitHub state.
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -20,8 +23,13 @@ from .pr_babysit import (
     _load_pr_data,
 )
 from .procutil import run_hidden
+from .pr_gates_checks import check_feature_release_fragment
 from .pr_gates_closing import body_has_strict_closing_keyword
-from .pr_gates_contract import RECOMMENDED_REQUIRED_CHECK_CONTEXTS, RELEASE_FRAGMENT_PATH_RE
+from .pr_gates_contract import (
+    RECOMMENDED_REQUIRED_CHECK_CONTEXTS,
+    RELEASE_FRAGMENT_PATH_RE,
+    UNRELEASED_FRAGMENT_PATH_RE,
+)
 from .pr_watch_guards import (
     compute_raw_ci_state,
     fetch_required_check_contexts,
@@ -206,9 +214,45 @@ def _fetch_pull(client: GhClient, repo: str, pr_number: int) -> dict[str, Any]:
     return pull
 
 
-def _fetch_changed_files(client: GhClient, repo: str, pr_number: int) -> list[str]:
+def _fetch_pr_file_json(
+    client: GhClient,
+    repo: str,
+    *,
+    ref: str | None,
+    path: str,
+) -> object | None:
+    if not ref:
+        return None
     owner, name = _split_repo(repo)
-    paths: list[str] = []
+    try:
+        data = client.api(
+            f"repos/{owner}/{name}/contents/{path}",
+            fields={"ref": ref},
+        )
+    except GhApiError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    encoding = str(data.get("encoding") or "")
+    content = data.get("content")
+    if encoding != "base64" or not isinstance(content, str):
+        return None
+    try:
+        text = base64.b64decode(content).decode("utf-8")
+        return json.loads(text)
+    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _fetch_changed_files(client: GhClient, repo: str, pr_number: int) -> list[str]:
+    return [path for path, _ in _fetch_changed_file_entries(client, repo, pr_number)]
+
+
+def _fetch_changed_file_entries(
+    client: GhClient, repo: str, pr_number: int
+) -> list[tuple[str, str]]:
+    owner, name = _split_repo(repo)
+    entries: list[tuple[str, str]] = []
     page = 1
     while True:
         batch = (
@@ -222,15 +266,16 @@ def _fetch_changed_files(client: GhClient, repo: str, pr_number: int) -> list[st
             break
         for item in batch:
             if isinstance(item, dict):
-                if str(item.get("status") or "") == "removed":
+                status = str(item.get("status") or "").strip()
+                if status == "removed":
                     continue
                 filename = item.get("filename")
                 if filename:
-                    paths.append(str(filename))
+                    entries.append((str(filename), status or "changed"))
         if len(batch) < 100:
             break
         page += 1
-    return paths
+    return entries
 
 
 def _fetch_commit_statuses(client: GhClient, repo: str, head_sha: str) -> dict[str, Any]:
@@ -488,14 +533,37 @@ def verify_pr(
         )
 
     if pr_type in FRAGMENT_REQUIRED_PR_TYPES:
-        paths = _fetch_changed_files(gh, target, pr_number)
-        fragment_paths = [p for p in paths if RELEASE_FRAGMENT_RE.match(p)]
-        if fragment_paths:
+        file_entries = _fetch_changed_file_entries(gh, target, pr_number)
+        paths = [path for path, _ in file_entries]
+        file_statuses = dict(file_entries)
+        fragment_payloads: dict[str, object] | None = None
+        if pr_type == "Hardening":
+            head_sha = str((pull.get("head") or {}).get("sha") or "")
+            fragment_payloads = {}
+            for path in paths:
+                if UNRELEASED_FRAGMENT_PATH_RE.match(path):
+                    payload = _fetch_pr_file_json(
+                        gh,
+                        target,
+                        ref=head_sha or None,
+                        path=path,
+                    )
+                    if payload is not None:
+                        fragment_payloads[path] = payload
+        fail = check_feature_release_fragment(
+            labels,
+            paths,
+            workspace=Path.cwd(),
+            fragment_payloads=fragment_payloads,
+            file_statuses=file_statuses,
+        )
+        if fail is None:
+            fragment_paths = [p for p in paths if RELEASE_FRAGMENT_RE.match(p)]
             checks.append(
                 VerifyCheck(
                     "release_fragment",
                     True,
-                    "Release fragment present under .agentic/releases/unreleased/ or epic-<NNN>-<slug>/.",
+                    "Release fragment gate passed.",
                     {"paths": fragment_paths[:5]},
                 )
             )
@@ -504,8 +572,7 @@ def verify_pr(
                 VerifyCheck(
                     "release_fragment",
                     False,
-                    f"{pr_type} PRs require a JSON fragment under .agentic/releases/unreleased/ "
-                    "or .agentic/releases/epic-<NNN>-<slug>/.",
+                    fail.message,
                 )
             )
     elif pr_type:

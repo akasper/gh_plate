@@ -189,6 +189,72 @@ def git_changed_paths(
     return out
 
 
+_GIT_NAME_STATUS_TO_GITHUB = {
+    "A": "added",
+    "M": "modified",
+    "D": "removed",
+    "R": "renamed",
+    "C": "copied",
+    "T": "changed",
+}
+
+
+def git_file_statuses(
+    repo_root: Path,
+    base_branch: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_hidden,
+) -> dict[str, str]:
+    """Map changed paths to GitHub-style file status for local preflight."""
+    root = repo_root.resolve()
+    ref = f"origin/{base_branch}"
+    merge_base = runner(
+        ["git", "-C", str(root), "merge-base", "HEAD", ref],
+        capture_output=True,
+        text=True,
+    )
+    if merge_base.returncode != 0:
+        merge_base = runner(
+            ["git", "-C", str(root), "merge-base", "HEAD", base_branch],
+            capture_output=True,
+            text=True,
+        )
+    base_sha = (merge_base.stdout or "").strip()
+    statuses: dict[str, str] = {}
+
+    def absorb(diff_args: list[str]) -> None:
+        diff = runner(diff_args, capture_output=True, text=True)
+        if diff.returncode != 0:
+            return
+        for line in (diff.stdout or "").splitlines():
+            parts = line.split("\t")
+            if len(parts) == 2:
+                code, path = parts[0].strip(), parts[1].strip()
+                if not path:
+                    continue
+                key = code[0] if code else "M"
+                statuses[path] = _GIT_NAME_STATUS_TO_GITHUB.get(key, "changed")
+            elif len(parts) == 3:
+                _code, _old, path = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                if path:
+                    statuses[path] = "renamed"
+
+    if base_sha:
+        absorb(["git", "-C", str(root), "diff", "--name-status", base_sha, "HEAD"])
+    absorb(["git", "-C", str(root), "diff", "--name-status", "--cached"])
+    untracked = runner(
+        ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+    )
+    if untracked.returncode == 0:
+        for path in (untracked.stdout or "").splitlines():
+            cleaned = path.strip()
+            if cleaned:
+                statuses.setdefault(cleaned, "added")
+    return statuses
+
+
 def run_preflight(
     *,
     body: str | None = None,
@@ -224,13 +290,14 @@ def run_preflight(
         pr_labels=label_list,
     )
     compare_base = base_ref or expected
+    runner = git_runner or run_hidden
     paths = changed_paths
+    file_statuses: dict[str, str] | None = None
     if paths is None:
-        runner = git_runner or run_hidden
         paths = git_changed_paths(root, compare_base, runner=runner)
+        file_statuses = git_file_statuses(root, compare_base, runner=runner)
 
     if head_ref is None:
-        runner = git_runner or run_hidden
         head_ref = current_git_branch(root, runner=runner)
 
     rw_open = bool(release_status.get("release_window_open"))
@@ -246,6 +313,8 @@ def run_preflight(
         release_branch_mode=mode,
         release_track_branches=tracks if isinstance(tracks, dict) else {},
         release_window_open=rw_open,
+        workspace=root,
+        file_statuses=file_statuses,
     )
     return preflight_report_dict(failures, expected_base=expected, labels=label_list)
 

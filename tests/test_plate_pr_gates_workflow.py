@@ -14,7 +14,6 @@ from plate_core.pr_gates_contract import (
     RELEASE_FRAGMENT_PATH_RE,
     find_stale_required_check_contexts,
     missing_recommended_check_contexts,
-    release_fragment_path_js_expression,
     validate_feature_fragment_gate_on_all_admitted_pr_events,
     validate_merged_pr_gates_workflow,
     validate_pr_gates_multi_label_event_safety,
@@ -291,12 +290,13 @@ class PlatePrGatesWorkflowTests(unittest.TestCase):
             _step_if_requires_both_review_events(review_only.split("uses:")[0])[0],
         )
 
-    def test_feature_fragment_js_regex_is_generated_from_python(self):
+    def test_feature_fragment_gate_uses_plate_core_runtime(self):
+        from plate_core.pr_gates_contract import RELEASE_FRAGMENT_GATE_CLI_MODULE
+
         repo_path, payload_path = workflow_paths(REPO_ROOT)
-        expected = release_fragment_path_js_expression()
         for path in (repo_path, payload_path):
             text = path.read_text(encoding="utf-8")
-            self.assertIn(expected, text, msg=f"{path}")
+            self.assertIn(RELEASE_FRAGMENT_GATE_CLI_MODULE, text, msg=f"{path}")
         sample_ok = ".agentic/Releases/Unreleased/slug.JSON"
         self.assertTrue(RELEASE_FRAGMENT_PATH_RE.match(sample_ok))
 

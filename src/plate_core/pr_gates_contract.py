@@ -48,6 +48,22 @@ RELEASE_FRAGMENT_GATE_FAILURE_LINES = (
     "If this PR is not a Feature or Hardening PR, remove the type label."
 )
 
+HARDENING_RELEASE_FRAGMENT_FAILURE_LINES = (
+    "Hardening pull requests must add a new release fragment JSON at "
+    ".agentic/releases/unreleased/<slug>.json with change_type \"hardening\". "
+    "Epic directories (.agentic/releases/epic-<NNN>-<slug>/) are not accepted for "
+    "Hardening PRs. The fragment file must be newly added in this PR (not only "
+    "modified). See `.agentic/releases/unreleased/README.md`."
+)
+
+# Matches Hardening-only unreleased fragment paths (not epic-*).
+UNRELEASED_FRAGMENT_PATH_RE = re.compile(
+    r"^\.agentic/releases/unreleased/[^/]+\.json$",
+    re.IGNORECASE,
+)
+
+RELEASE_FRAGMENT_GATE_CLI_MODULE = "plate_core.pr_release_fragment_gate"
+
 # Unique substring for validate_merged_pr_gates_workflow (must stay in injected setFailed text).
 RELEASE_FRAGMENT_GATE_FAILURE_MARKER = "release fragment JSON"
 if RELEASE_FRAGMENT_GATE_FAILURE_MARKER not in RELEASE_FRAGMENT_GATE_FAILURE_LINES:
@@ -209,7 +225,8 @@ _FEATURE_FRAGMENT_GATE_IF = re.compile(
     r"(?m)^      - name: Gate — Feature release fragment\n"
     r"        if: \|\n"
     r"((?:          .+\n)+?)"
-    r"        uses: actions/github-script@v8\n"
+    r"(?:        env:\n(?:          .+\n)+?)?"
+    r"        (?:uses: actions/github-script@v8\n|run: \|\n)"
 )
 
 
@@ -398,8 +415,13 @@ def validate_feature_fragment_ignores_removed_files(text: str) -> list[str]:
     if frag_idx < 0:
         errors.append("missing Feature release fragment gate for removed-file contract")
         return errors
-    block = text[frag_idx : frag_idx + 2500]
-    if 'status !== "removed"' not in block and "status !== 'removed'" not in block:
+    block = text[frag_idx : frag_idx + 3500]
+    removed_filter_ok = (
+        'status !== "removed"' in block
+        or "status !== 'removed'" in block
+        or RELEASE_FRAGMENT_GATE_CLI_MODULE in block
+    )
+    if not removed_filter_ok:
         errors.append(
             'Feature fragment gate must filter listFiles with status !== "removed"'
         )
@@ -407,21 +429,31 @@ def validate_feature_fragment_ignores_removed_files(text: str) -> list[str]:
         errors.append(
             "Feature fragment gate must not accept versioned .agentic/releases/**/*.json paths (#1576)"
         )
-    if "fragmentPath" not in block and "hasFragment" not in block:
+    gate_runtime_ok = RELEASE_FRAGMENT_GATE_CLI_MODULE in block or (
+        "fragmentPath" in block or "hasFragment" in block
+    )
+    if not gate_runtime_ok:
         errors.append(
-            "Feature fragment gate must match unreleased or epic-* JSON fragment paths (#1576)"
+            "Feature fragment gate must invoke plate_core release-fragment gate or match "
+            "unreleased or epic-* JSON fragment paths (#1576)"
         )
     return errors
 
 
 def validate_feature_fragment_js_regex_matches_python(text: str) -> list[str]:
-    """Workflow JS fragmentPath must match RELEASE_FRAGMENT_PATH_RE (#1576 review P2)."""
+    """Workflow invokes plate-core release fragment gate (#1604); legacy JS regex optional."""
     errors: list[str] = []
-    expected = release_fragment_path_js_expression()
     frag_idx = text.find("Gate — Feature release fragment")
     if frag_idx < 0:
         return errors
-    block = text[frag_idx : frag_idx + 2500]
+    block = text[frag_idx : frag_idx + 3500]
+    if RELEASE_FRAGMENT_GATE_CLI_MODULE in block:
+        if RELEASE_FRAGMENT_GATE_FAILURE_MARKER not in block:
+            errors.append(
+                "Feature fragment gate run step must include release fragment failure marker comment"
+            )
+        return errors
+    expected = release_fragment_path_js_expression()
     if expected not in block:
         errors.append(
             f"Feature fragment gate must use generated JS regex {expected!r} "

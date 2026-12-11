@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import plate_core.pr_gates_payload as payload
@@ -82,6 +85,14 @@ class PrPreflightGateTests(unittest.TestCase):
         self.assertTrue(any("gh pr create --label" in msg for msg in messages))
 
 
+def _hardening_fragment_payload(path: str = ".agentic/releases/unreleased/hardening-1456.json") -> dict[str, object]:
+    return {path: {"change_type": "hardening", "slug": "hardening-1456"}}
+
+
+def _added(path: str) -> dict[str, str]:
+    return {path: "added"}
+
+
 class HardeningPrTypeTests(unittest.TestCase):
     def test_hardening_only_is_accepted(self):
         self.assertIsNone(check_pr_type_labels(["Hardening", "area:tests"]))
@@ -102,10 +113,51 @@ class HardeningPrTypeTests(unittest.TestCase):
         self.assertEqual(failure.check_id, "release_fragment")
 
     def test_hardening_with_fragment_passes(self):
+        path = ".agentic/releases/unreleased/hardening-1456.json"
         self.assertIsNone(
             check_feature_release_fragment(
                 ["Hardening"],
-                [".agentic/releases/unreleased/hardening-1456.json"],
+                [path],
+                fragment_payloads=_hardening_fragment_payload(path),
+                file_statuses=_added(path),
+            )
+        )
+
+    def test_hardening_modified_existing_fragment_fails(self):
+        path = ".agentic/releases/unreleased/prior-pr-fragment.json"
+        self.assertIsNotNone(
+            check_feature_release_fragment(
+                ["Hardening"],
+                [path],
+                fragment_payloads={path: {"change_type": "hardening"}},
+                file_statuses={path: "modified"},
+            )
+        )
+
+    def test_hardening_wrong_type_unreleased_fragment_fails(self):
+        path = ".agentic/releases/unreleased/wrong.json"
+        self.assertIsNotNone(
+            check_feature_release_fragment(
+                ["Hardening"],
+                [path],
+                fragment_payloads={path: {"change_type": "feature"}},
+                file_statuses=_added(path),
+            )
+        )
+
+    def test_hardening_legacy_release_json_alone_fails(self):
+        self.assertIsNotNone(
+            check_feature_release_fragment(
+                ["Hardening"],
+                [".agentic/releases/v0.11.0/release.json"],
+            )
+        )
+
+    def test_hardening_released_only_fragment_fails(self):
+        self.assertIsNotNone(
+            check_feature_release_fragment(
+                ["Hardening"],
+                [".agentic/releases/v0.11.0/fragments/hardening-issue-type-1456.json"],
             )
         )
 
@@ -114,6 +166,19 @@ class HardeningPrTypeTests(unittest.TestCase):
             check_feature_release_fragment(
                 ["Feature"],
                 [".agentic/releases/v0.11.0/fragments/hardening-issue-type-1456.json"],
+            )
+        )
+
+    def test_hardening_epic_fragment_without_unreleased_hardening_fails(self):
+        self.assertIsNotNone(
+            check_feature_release_fragment(
+                ["Hardening"],
+                [".agentic/releases/epic-123-delete-boondoggles/change.json"],
+                fragment_payloads={
+                    ".agentic/releases/epic-123-delete-boondoggles/change.json": {
+                        "change_type": "hardening"
+                    }
+                },
             )
         )
 
@@ -164,16 +229,27 @@ class HardeningPrTypeTests(unittest.TestCase):
         self.assertEqual(failure.check_id, "closing_keyword")
 
     def test_hardening_preflight_slice_passes(self):
-        failures = run_preflight_gate_checks(
-            body="Closes #1456\n",
-            labels=["Hardening", "area:tests"],
-            base="release",
-            changed_paths=[".agentic/releases/unreleased/hardening-1456.json"],
-            owner="akasper",
-            repo="plate",
-            release_branch_mode="legacy",
-            release_track_branches={"release": True},
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frag = root / ".agentic/releases/unreleased/hardening-1456.json"
+            frag.parent.mkdir(parents=True, exist_ok=True)
+            frag.write_text(
+                json.dumps({"change_type": "hardening", "slug": "hardening-1456"}),
+                encoding="utf-8",
+            )
+            frag_path = ".agentic/releases/unreleased/hardening-1456.json"
+            failures = run_preflight_gate_checks(
+                body="Closes #1456\n",
+                labels=["Hardening", "area:tests"],
+                base="release",
+                changed_paths=[frag_path],
+                owner="akasper",
+                repo="plate",
+                release_branch_mode="legacy",
+                release_track_branches={"release": True},
+                workspace=root,
+                file_statuses=_added(frag_path),
+            )
         self.assertEqual(failures, [])
 
 

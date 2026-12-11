@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import unittest
 from unittest.mock import patch
@@ -41,10 +42,22 @@ class _FakeClient:
         return self.responses.get(key, self.responses.get(endpoint, {}))
 
 
+def _github_file_contents(payload: dict) -> dict:
+    return {
+        "encoding": "base64",
+        "content": base64.b64encode(json.dumps(payload).encode()).decode(),
+    }
+
+
 def _verify_pr_fixtures(overrides=None):
     base = {
         "repos/o/r/pulls/9": _good_pull(),
-        "repos/o/r/pulls/9/files": [{"filename": ".agentic/releases/unreleased/pr-verify-1365.json"}],
+        "repos/o/r/pulls/9/files": [
+            {
+                "filename": ".agentic/releases/unreleased/pr-verify-1365.json",
+                "status": "added",
+            }
+        ],
         "repos/o/r/compare/base111...abc123": {"behind_by": 0, "ahead_by": 1},
         "repos/o/r/commits/abc123/status": {"state": "success", "total_count": 0, "statuses": []},
         ("repos/o/r/commits/abc123/statuses", "GET", (("page", 1), ("per_page", 100))): [],
@@ -228,12 +241,18 @@ class TestVerifyPr(unittest.TestCase):
         self.assertFalse(fragment["passed"])
 
     def test_hardening_requires_fragment_and_accepts_it(self):
+        frag_path = ".agentic/releases/unreleased/pr-verify-1365.json"
         client = _FakeClient(
             _verify_pr_fixtures(
                 {
                     "repos/o/r/pulls/9": _good_pull(
                         labels=[{"name": "Hardening"}, {"name": "area:tests"}]
                     ),
+                    (
+                        f"repos/o/r/contents/{frag_path}",
+                        "GET",
+                        (("ref", "abc123"),),
+                    ): _github_file_contents({"change_type": "hardening"}),
                 }
             )
         )
@@ -244,6 +263,46 @@ class TestVerifyPr(unittest.TestCase):
         self.assertIn("release_fragment", ids)
         type_check = next(c for c in report["checks"] if c["id"] == "pr_type_label")
         self.assertTrue(type_check["passed"])
+
+    def test_hardening_modified_fragment_fails_verify(self):
+        frag_path = ".agentic/releases/unreleased/prior.json"
+        client = _FakeClient(
+            _verify_pr_fixtures(
+                {
+                    "repos/o/r/pulls/9": _good_pull(labels=[{"name": "Hardening"}]),
+                    "repos/o/r/pulls/9/files": [{"filename": frag_path, "status": "modified"}],
+                    (
+                        f"repos/o/r/contents/{frag_path}",
+                        "GET",
+                        (("ref", "abc123"),),
+                    ): _github_file_contents({"change_type": "hardening"}),
+                }
+            )
+        )
+        with patch("plate_core.pr_verify.fetch_required_check_contexts", return_value=frozenset()):
+            report = verify_pr(9, repo="o/r", client=client)
+        fragment = next(c for c in report["checks"] if c["id"] == "release_fragment")
+        self.assertFalse(fragment["passed"])
+
+    def test_hardening_wrong_type_fragment_fails_verify(self):
+        frag_path = ".agentic/releases/unreleased/wrong.json"
+        client = _FakeClient(
+            _verify_pr_fixtures(
+                {
+                    "repos/o/r/pulls/9": _good_pull(labels=[{"name": "Hardening"}]),
+                    "repos/o/r/pulls/9/files": [{"filename": frag_path, "status": "added"}],
+                    (
+                        f"repos/o/r/contents/{frag_path}",
+                        "GET",
+                        (("ref", "abc123"),),
+                    ): _github_file_contents({"change_type": "feature"}),
+                }
+            )
+        )
+        with patch("plate_core.pr_verify.fetch_required_check_contexts", return_value=frozenset()):
+            report = verify_pr(9, repo="o/r", client=client)
+        fragment = next(c for c in report["checks"] if c["id"] == "release_fragment")
+        self.assertFalse(fragment["passed"])
 
     def test_hardening_without_fragment_fails(self):
         client = _FakeClient(

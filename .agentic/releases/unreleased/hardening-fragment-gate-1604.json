@@ -1,0 +1,15 @@
+{
+  "slug": "hardening-fragment-gate-1604",
+  "change_type": "hardening",
+  "surface": ".github/workflows/plate-pr-gates.yml, src/plate_core/pr_gates_checks.py, src/plate_core/pr_release_fragment_gate.py",
+  "summary": "Require Hardening PRs to change an unreleased fragment with change_type hardening; fix hardening issue template YAML and add issue-template parse tests.",
+  "migration_impact": "Downstream repos should sync plate-pr-gates.yml and hardening.yml only after upgrading to plate-core >= 0.12.2 (first release that ships plate_core.pr_release_fragment_gate). The template payload still pins plate-core==0.12.1 until that version is published; do not sync the new gate workflow while pinned at 0.12.1. Hardening-labeled PRs no longer pass the fragment gate on path match alone.",
+  "migration_guidance": [
+    "1. Upgrade to plate-core >= 0.12.2 on PyPI (or use in-tree plate-core from plate main/release-minor via PYTHONPATH) before importing payload changes that invoke plate_core.pr_release_fragment_gate.",
+    "2. Run gh plate import-payload or copy updated plate-pr-gates.yml and .github/ISSUE_TEMPLATE/hardening.yml from plate-core after the upgrade.",
+    "3. Hardening PRs must add a new `.agentic/releases/unreleased/<slug>.json` with `change_type: \"hardening\"` (epic-* directories are not allowed; the file must be added in the PR, not only modified)."
+  ],
+  "agent_notes": "Feature PR fragment behavior (unreleased or epic paths, no content gate) is unchanged.",
+  "breaking": false,
+  "links": ["#1604"]
+}
