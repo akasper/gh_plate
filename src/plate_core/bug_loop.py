@@ -17,24 +17,29 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .work_loop_engine import (
+    BUG_STAGES,
+    InvalidRunStatus,
+    InvalidStage,
+    RunNotActive,
+    RunNotBlocked,
+    TerminalRun,
+    assert_cancel_allowed,
+    assert_run_active_for_advance,
+    assert_run_mutable,
+    next_stage as engine_next_stage,
+    stage_names,
+    unblock_run,
+    validate_run_status,
+    validate_stage,
+)
+
 BUG_LOOP_DIR = Path(".agentic/bug_loops")
 RUNS_FILE = "runs.json"
 MARKER_BEGIN = "<!-- PLATE-BUG-LOOP:BEGIN -->"
 MARKER_END = "<!-- PLATE-BUG-LOOP:END -->"
 
-STAGES = (
-    "plan",
-    "open_pr_draft",
-    "add_failing_test",
-    "implement_fix",
-    "ready_for_review",
-    "babysit",
-    "human_checkpoint",
-    "merge_eligible",
-    "done",
-    "blocked",
-    "cancelled",
-)
+STAGES = stage_names(BUG_STAGES)
 
 # Stage → agent packet prompt
 STAGE_PROMPTS: dict[str, str] = {
@@ -139,24 +144,7 @@ def render_bug_loop_marker(payload: dict[str, Any]) -> str:
 
 
 def next_stage(current: str, *, skip_checkpoint: bool = False) -> str:
-    order = [
-        "plan",
-        "open_pr_draft",
-        "add_failing_test",
-        "implement_fix",
-        "ready_for_review",
-        "babysit",
-        "human_checkpoint",
-        "merge_eligible",
-        "done",
-    ]
-    if current not in order:
-        return "plan"
-    i = order.index(current)
-    nxt = order[min(i + 1, len(order) - 1)]
-    if skip_checkpoint and nxt == "human_checkpoint":
-        return "merge_eligible"
-    return nxt
+    return engine_next_stage(current, BUG_STAGES, skip_checkpoint=skip_checkpoint)
 
 
 def assess_human_required(
@@ -511,14 +499,35 @@ def update_bug_loop(
             break
     if not found:
         return {"ok": False, "error": f"run not found: {run_id}"}
+    mutating = any(
+        [
+            stage,
+            status,
+            pr_number is not None,
+            branch is not None,
+            checkpoint_id is not None,
+            note,
+        ]
+    )
+    if mutating:
+        try:
+            assert_run_mutable(found)
+        except TerminalRun as exc:
+            return {"ok": False, "error": str(exc), "run": found}
     if stage:
-        if stage not in STAGES:
-            return {"ok": False, "error": f"invalid stage: {stage}"}
+        try:
+            validate_stage(stage, BUG_STAGES)
+        except InvalidStage as exc:
+            return {"ok": False, "error": str(exc), "run": found}
         found["stage"] = stage
         found.setdefault("history", []).append(
             {"ts": _now(), "stage": stage, "event": "set_stage"}
         )
     if status:
+        try:
+            validate_run_status(status)
+        except InvalidRunStatus as exc:
+            return {"ok": False, "error": str(exc), "run": found}
         found["status"] = status
     if pr_number is not None:
         found["pr_number"] = pr_number
@@ -653,8 +662,10 @@ def advance_bug_loop(
             break
     if not found:
         return {"ok": False, "error": f"run not found: {run_id}"}
-    if found.get("status") not in ("active",):
-        return {"ok": False, "error": f"run not active: {found.get('status')}", "run": found}
+    try:
+        assert_run_active_for_advance(found)
+    except RunNotActive as exc:
+        return {"ok": False, "error": str(exc), "run": found}
 
     if pr_number is not None:
         found["pr_number"] = pr_number
@@ -664,6 +675,10 @@ def advance_bug_loop(
         found.setdefault("notes", []).append(note)
 
     cur = str(found.get("stage") or "plan")
+    try:
+        validate_stage(cur, BUG_STAGES)
+    except InvalidStage as exc:
+        return {"ok": False, "error": str(exc), "run": found}
     # Gate: cannot leave babysit / merge_eligible if gates say not clean (when provided)
     if cur in ("babysit", "merge_eligible") and gates is not None:
         from .pr_babysit import evaluate_babysit_gates
@@ -785,7 +800,48 @@ def run_bug_loop_tick(
 
 
 def cancel_bug_loop(run_id: str, *, note: str = "", base_dir: Path | None = None) -> dict[str, Any]:
-    return update_bug_loop(run_id, status="cancelled", stage="cancelled", note=note or "cancelled", base_dir=base_dir)
+    data = _load(base_dir)
+    found = None
+    for r in data["runs"]:
+        if r.get("id") == run_id:
+            found = r
+            break
+    if not found:
+        return {"ok": False, "error": f"run not found: {run_id}"}
+    assert_cancel_allowed(found)
+    found["status"] = "cancelled"
+    found.setdefault("notes", []).append(note or "cancelled")
+    found.setdefault("history", []).append(
+        {"ts": _now(), "stage": found.get("stage"), "event": "cancelled"}
+    )
+    found["updated_at"] = _now()
+    _save(data, base_dir)
+    return {"ok": True, "run": found, "packet": stage_packet(found)}
+
+
+def unblock_bug_loop(
+    run_id: str, *, note: str = "", base_dir: Path | None = None
+) -> dict[str, Any]:
+    data = _load(base_dir)
+    found = None
+    for r in data["runs"]:
+        if r.get("id") == run_id:
+            found = r
+            break
+    if not found:
+        return {"ok": False, "error": f"run not found: {run_id}"}
+    try:
+        unblock_run(found)
+    except RunNotBlocked as exc:
+        return {"ok": False, "error": str(exc), "run": found}
+    if note:
+        found.setdefault("notes", []).append(note)
+    found.setdefault("history", []).append(
+        {"ts": _now(), "stage": found.get("stage"), "event": "unblocked"}
+    )
+    found["updated_at"] = _now()
+    _save(data, base_dir)
+    return {"ok": True, "run": found, "packet": stage_packet(found)}
 
 
 def bug_loop_feed_items(
