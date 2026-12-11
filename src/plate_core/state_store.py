@@ -235,6 +235,9 @@ def locked_json(
 
         yield data
 
+        if data.pop("__plate_dirty__", True) is False:
+            return
+
         if save_refused(target):
             raise CorruptStateError(f"refusing save for corrupt store {target}")
 

@@ -206,6 +206,7 @@ from .hybrid import (
 )
 from .scheduled_ops import (
     complete_op_run,
+    renew_op_run_lease,
     list_op_runs,
     list_ops,
     plan_op,
@@ -1793,6 +1794,27 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
                 status=str(args.get("status") or "done"),
                 note=str(args.get("note") or ""),
             )
+        elif name == "plate_scheduled_op_renew":
+            ext = args.get("extend_sec")
+            if ext is not None:
+                try:
+                    ext = int(ext)
+                except (TypeError, ValueError, OverflowError):
+                    payload = {
+                        "ok": False,
+                        "error": "extend_sec must be an integer",
+                        "extend_sec": ext,
+                    }
+                else:
+                    payload = renew_op_run_lease(
+                        str(args.get("run_id") or args.get("id") or ""),
+                        extend_sec=ext,
+                    )
+            else:
+                payload = renew_op_run_lease(
+                    str(args.get("run_id") or args.get("id") or ""),
+                    extend_sec=None,
+                )
         elif name == "plate_scheduled_ops_feed":
             payload = {
                 "items": ops_feed_items(
@@ -4805,6 +4827,18 @@ def run() -> None:
                                         "run_id": {"type": "string"},
                                         "status": {"type": "string"},
                                         "note": {"type": "string"},
+                                    },
+                                    "required": ["run_id"],
+                                },
+                            },
+                            {
+                                "name": "plate_scheduled_op_renew",
+                                "description": "Renew lease on a live scheduled op run while lease is active (#1377).",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "run_id": {"type": "string"},
+                                        "extend_sec": {"type": "integer"},
                                     },
                                     "required": ["run_id"],
                                 },

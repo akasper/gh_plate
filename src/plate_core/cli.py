@@ -253,6 +253,7 @@ from .hybrid import (
 )
 from .scheduled_ops import (
     complete_op_run,
+    renew_op_run_lease,
     list_op_runs,
     list_ops,
     plan_op,
@@ -2823,6 +2824,7 @@ def cmd_scheduled_ops(args: argparse.Namespace) -> int:
             getattr(args, "plan", None),
             getattr(args, "runs", False),
             getattr(args, "complete", None),
+            getattr(args, "renew", None),
         ]
     ):
         if getattr(args, "status", False) or (
@@ -2831,6 +2833,7 @@ def cmd_scheduled_ops(args: argparse.Namespace) -> int:
             and not getattr(args, "plan", None)
             and not getattr(args, "runs", False)
             and not getattr(args, "complete", None)
+            and not getattr(args, "renew", None)
         ):
             st = scheduled_ops_status(
                 risk_tolerance=str(getattr(args, "risk_tolerance", None) or "medium")
@@ -2914,6 +2917,32 @@ def cmd_scheduled_ops(args: argparse.Namespace) -> int:
             print(json.dumps(out))
             return 0 if out.get("ok") else 1
         print(f"complete ok={out.get('ok')}")
+        return 0 if out.get("ok") else 1
+
+    if getattr(args, "renew", None):
+        extend = getattr(args, "renew_extend_sec", None)
+        if extend is not None:
+            try:
+                extend = int(extend)
+            except (TypeError, ValueError, OverflowError):
+                payload = {
+                    "ok": False,
+                    "error": "extend_sec must be an integer",
+                    "extend_sec": extend,
+                }
+                if args.json:
+                    print(json.dumps(payload))
+                    return 1
+                print(payload["error"])
+                return 1
+        out = renew_op_run_lease(
+            str(args.renew),
+            extend_sec=extend,
+        )
+        if args.json:
+            print(json.dumps(out))
+            return 0 if out.get("ok") else 1
+        print(f"renew ok={out.get('ok')} lease_until={out.get('lease_until')}")
         return 0 if out.get("ok") else 1
 
     return 0
@@ -6103,6 +6132,14 @@ def build_parser() -> argparse.ArgumentParser:
     sops.add_argument("--run-status", dest="run_status", default="all")
     sops.add_argument("--complete", metavar="RUN_ID")
     sops.add_argument("--complete-status", dest="complete_status", default="done")
+    sops.add_argument("--renew", metavar="RUN_ID", help="Renew lease on a live run (#1377)")
+    sops.add_argument(
+        "--renew-extend-sec",
+        dest="renew_extend_sec",
+        type=int,
+        default=None,
+        help="Seconds to extend lease (default: op lease window)",
+    )
     sops.add_argument("--note", default="")
     sops.add_argument("--limit", type=int, default=50)
     sops.add_argument(
