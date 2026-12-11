@@ -344,7 +344,9 @@ class TestPMCycle(unittest.TestCase):
     def test_complete_assignment(self):
         with tempfile.TemporaryDirectory() as tmp:
             pm = ProjectManager(repo=None, state_dir=Path(tmp))
-            with patch.object(pm, "get_status", return_value=self._fake_status()), patch.object(
+            with patch("plate_core.pm._ledger_pm"), patch.object(
+                pm, "get_status", return_value=self._fake_status()
+            ), patch.object(
                 pm,
                 "collect_work",
                 return_value=[{"id": "w9", "title": "Do thing", "type": "feature"}],

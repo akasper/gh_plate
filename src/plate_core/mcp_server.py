@@ -3694,7 +3694,7 @@ def run() -> None:
                             },
                             {
                                 "name": "plate_pm_complete",
-                                "description": "Mark a PM assignment done/cancelled, or Approve & run (status=run|approve) to promote proposed→delegated with fleet/loop dispatch under explicit human consent (#660). Works when risk=off.",
+                                "description": "Transition a PM assignment via #1371 state machine: status=done|cancelled|blocked|proposed (from allowed from-states only), or Approve & run (status=run|approve|approved|approve_run|approve-and-run) to promote proposed/blocked→delegated with fleet/loop dispatch (#660). Illegal or unknown statuses return ok=false. Works when risk=off.",
                                 "inputSchema": {
                                     "type": "object",
                                     "properties": {
@@ -3702,7 +3702,7 @@ def run() -> None:
                                         "assignment_id": {"type": "string"},
                                         "status": {
                                             "type": "string",
-                                            "description": "done|cancelled|run|approve|delegated|proposed|blocked",
+                                            "description": "done|cancelled|blocked|proposed|run|approve|approved|approve_run|approve-and-run (validated transitions only; see PM_ASSIGNMENT_STATUS_DOC)",
                                         },
                                         "note": {"type": "string"},
                                     },
