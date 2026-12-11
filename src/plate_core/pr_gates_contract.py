@@ -49,9 +49,11 @@ RELEASE_FRAGMENT_GATE_FAILURE_LINES = (
 )
 
 HARDENING_RELEASE_FRAGMENT_FAILURE_LINES = (
-    "Hardening pull requests must include an unreleased release fragment JSON at "
-    ".agentic/releases/unreleased/<slug>.json with change_type \"hardening\" "
-    "(see `.agentic/releases/unreleased/README.md`)."
+    "Hardening pull requests must add a new release fragment JSON at "
+    ".agentic/releases/unreleased/<slug>.json with change_type \"hardening\". "
+    "Epic directories (.agentic/releases/epic-<NNN>-<slug>/) are not accepted for "
+    "Hardening PRs. The fragment file must be newly added in this PR (not only "
+    "modified). See `.agentic/releases/unreleased/README.md`."
 )
 
 # Matches Hardening-only unreleased fragment paths (not epic-*).

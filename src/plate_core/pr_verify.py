@@ -245,8 +245,14 @@ def _fetch_pr_file_json(
 
 
 def _fetch_changed_files(client: GhClient, repo: str, pr_number: int) -> list[str]:
+    return [path for path, _ in _fetch_changed_file_entries(client, repo, pr_number)]
+
+
+def _fetch_changed_file_entries(
+    client: GhClient, repo: str, pr_number: int
+) -> list[tuple[str, str]]:
     owner, name = _split_repo(repo)
-    paths: list[str] = []
+    entries: list[tuple[str, str]] = []
     page = 1
     while True:
         batch = (
@@ -260,15 +266,16 @@ def _fetch_changed_files(client: GhClient, repo: str, pr_number: int) -> list[st
             break
         for item in batch:
             if isinstance(item, dict):
-                if str(item.get("status") or "") == "removed":
+                status = str(item.get("status") or "").strip()
+                if status == "removed":
                     continue
                 filename = item.get("filename")
                 if filename:
-                    paths.append(str(filename))
+                    entries.append((str(filename), status or "changed"))
         if len(batch) < 100:
             break
         page += 1
-    return paths
+    return entries
 
 
 def _fetch_commit_statuses(client: GhClient, repo: str, head_sha: str) -> dict[str, Any]:
@@ -526,7 +533,9 @@ def verify_pr(
         )
 
     if pr_type in FRAGMENT_REQUIRED_PR_TYPES:
-        paths = _fetch_changed_files(gh, target, pr_number)
+        file_entries = _fetch_changed_file_entries(gh, target, pr_number)
+        paths = [path for path, _ in file_entries]
+        file_statuses = dict(file_entries)
         fragment_payloads: dict[str, object] | None = None
         if pr_type == "Hardening":
             head_sha = str((pull.get("head") or {}).get("sha") or "")
@@ -546,6 +555,7 @@ def verify_pr(
             paths,
             workspace=Path.cwd(),
             fragment_payloads=fragment_payloads,
+            file_statuses=file_statuses,
         )
         if fail is None:
             fragment_paths = [p for p in paths if RELEASE_FRAGMENT_RE.match(p)]

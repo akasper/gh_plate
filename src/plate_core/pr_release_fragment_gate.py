@@ -18,21 +18,57 @@ def parse_labels(raw: str | None) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
-def list_pr_changed_paths(*, repo: str, pr_number: int) -> list[str]:
+def list_pr_changed_files(*, repo: str, pr_number: int) -> list[tuple[str, str]]:
     result = subprocess.run(
         [
             "gh",
             "api",
             f"repos/{repo}/pulls/{pr_number}/files",
             "--paginate",
-            "--jq",
-            '.[] | select(.status != "removed") | .filename',
         ],
         check=True,
         capture_output=True,
         text=True,
     )
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    files = json.loads(result.stdout or "[]")
+    if not isinstance(files, list):
+        raise SystemExit("unexpected pulls.listFiles payload")
+    out: list[tuple[str, str]] = []
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "").strip()
+        if status == "removed":
+            continue
+        path = str(item.get("filename") or "").strip()
+        if path:
+            out.append((path, status or "changed"))
+    return out
+
+
+def parse_changed_files_json(raw: str) -> tuple[list[str], dict[str, str]]:
+    """Accept a JSON array of path strings or {path, status} objects (for tests)."""
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list):
+        raise SystemExit("changed-paths-json must be a JSON array")
+    paths: list[str] = []
+    statuses: dict[str, str] = {}
+    for item in parsed:
+        if isinstance(item, str):
+            path = item.strip()
+            if path:
+                paths.append(path)
+                statuses.setdefault(path, "added")
+            continue
+        if isinstance(item, dict):
+            path = str(item.get("path") or item.get("filename") or "").strip()
+            if not path:
+                continue
+            paths.append(path)
+            statuses[path] = str(item.get("status") or "added").strip() or "added"
+            continue
+        raise SystemExit("changed-paths-json entries must be strings or objects")
+    return paths, statuses
 
 
 def run_gate(
@@ -40,11 +76,13 @@ def run_gate(
     labels: list[str],
     changed_paths: list[str],
     workspace: Path,
+    file_statuses: dict[str, str] | None = None,
 ) -> int:
     failure = check_feature_release_fragment(
         labels,
         changed_paths,
         workspace=workspace,
+        file_statuses=file_statuses,
     )
     if failure is None:
         return 0
@@ -77,17 +115,21 @@ def main(argv: list[str] | None = None) -> int:
     labels = parse_labels(args.labels)
     workspace = Path(args.workspace).resolve()
     if args.changed_paths_json:
-        changed_paths = json.loads(args.changed_paths_json)
-        if not isinstance(changed_paths, list):
-            raise SystemExit("changed-paths-json must be a JSON array")
-        changed_paths = [str(p) for p in changed_paths]
+        changed_paths, file_statuses = parse_changed_files_json(args.changed_paths_json)
     else:
         repo = (args.repo or "").strip()
         if not repo:
             print("GITHUB_REPOSITORY or --repo is required", file=sys.stderr)
             return 1
-        changed_paths = list_pr_changed_paths(repo=repo, pr_number=args.pr_number)
-    return run_gate(labels=labels, changed_paths=changed_paths, workspace=workspace)
+        changed_files = list_pr_changed_files(repo=repo, pr_number=args.pr_number)
+        changed_paths = [path for path, _ in changed_files]
+        file_statuses = dict(changed_files)
+    return run_gate(
+        labels=labels,
+        changed_paths=changed_paths,
+        workspace=workspace,
+        file_statuses=file_statuses,
+    )
 
 
 if __name__ == "__main__":

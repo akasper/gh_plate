@@ -89,6 +89,10 @@ def _hardening_fragment_payload(path: str = ".agentic/releases/unreleased/harden
     return {path: {"change_type": "hardening", "slug": "hardening-1456"}}
 
 
+def _added(path: str) -> dict[str, str]:
+    return {path: "added"}
+
+
 class HardeningPrTypeTests(unittest.TestCase):
     def test_hardening_only_is_accepted(self):
         self.assertIsNone(check_pr_type_labels(["Hardening", "area:tests"]))
@@ -109,22 +113,35 @@ class HardeningPrTypeTests(unittest.TestCase):
         self.assertEqual(failure.check_id, "release_fragment")
 
     def test_hardening_with_fragment_passes(self):
+        path = ".agentic/releases/unreleased/hardening-1456.json"
         self.assertIsNone(
             check_feature_release_fragment(
                 ["Hardening"],
-                [".agentic/releases/unreleased/hardening-1456.json"],
-                fragment_payloads=_hardening_fragment_payload(),
+                [path],
+                fragment_payloads=_hardening_fragment_payload(path),
+                file_statuses=_added(path),
+            )
+        )
+
+    def test_hardening_modified_existing_fragment_fails(self):
+        path = ".agentic/releases/unreleased/prior-pr-fragment.json"
+        self.assertIsNotNone(
+            check_feature_release_fragment(
+                ["Hardening"],
+                [path],
+                fragment_payloads={path: {"change_type": "hardening"}},
+                file_statuses={path: "modified"},
             )
         )
 
     def test_hardening_wrong_type_unreleased_fragment_fails(self):
+        path = ".agentic/releases/unreleased/wrong.json"
         self.assertIsNotNone(
             check_feature_release_fragment(
                 ["Hardening"],
-                [".agentic/releases/unreleased/wrong.json"],
-                fragment_payloads={
-                    ".agentic/releases/unreleased/wrong.json": {"change_type": "feature"}
-                },
+                [path],
+                fragment_payloads={path: {"change_type": "feature"}},
+                file_statuses=_added(path),
             )
         )
 
@@ -220,16 +237,18 @@ class HardeningPrTypeTests(unittest.TestCase):
                 json.dumps({"change_type": "hardening", "slug": "hardening-1456"}),
                 encoding="utf-8",
             )
+            frag_path = ".agentic/releases/unreleased/hardening-1456.json"
             failures = run_preflight_gate_checks(
                 body="Closes #1456\n",
                 labels=["Hardening", "area:tests"],
                 base="release",
-                changed_paths=[".agentic/releases/unreleased/hardening-1456.json"],
+                changed_paths=[frag_path],
                 owner="akasper",
                 repo="plate",
                 release_branch_mode="legacy",
                 release_track_branches={"release": True},
                 workspace=root,
+                file_statuses=_added(frag_path),
             )
         self.assertEqual(failures, [])
 

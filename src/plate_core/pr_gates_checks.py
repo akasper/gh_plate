@@ -180,10 +180,14 @@ def has_hardening_release_fragment(
     *,
     workspace: Path | None = None,
     fragment_payloads: dict[str, object] | None = None,
+    file_statuses: dict[str, str] | None = None,
 ) -> bool:
+    statuses = file_statuses or {}
     for raw in changed_paths:
         path = (raw or "").strip()
         if not UNRELEASED_FRAGMENT_PATH_RE.match(path):
+            continue
+        if statuses.get(path) != "added":
             continue
         payload = _load_fragment_payload(
             path,
@@ -201,6 +205,7 @@ def check_feature_release_fragment(
     *,
     workspace: Path | None = None,
     fragment_payloads: dict[str, object] | None = None,
+    file_statuses: dict[str, str] | None = None,
 ) -> GateFailure | None:
     matches = pr_type_matches(normalize_label_list(labels))
     if len(matches) != 1 or matches[0] not in FRAGMENT_REQUIRED_PR_TYPES:
@@ -219,6 +224,7 @@ def check_feature_release_fragment(
         changed_paths,
         workspace=workspace,
         fragment_payloads=fragment_payloads,
+        file_statuses=file_statuses,
     ):
         return None
     return GateFailure("release_fragment", HARDENING_RELEASE_FRAGMENT_FAILURE_LINES)
@@ -376,6 +382,7 @@ def run_preflight_gate_checks(
     issue_labels: list[str] | None = None,
     release_window_open: bool = False,
     workspace: Path | None = None,
+    file_statuses: dict[str, str] | None = None,
 ) -> list[GateFailure]:
     failures: list[GateFailure] = []
     for check in (
@@ -386,6 +393,7 @@ def run_preflight_gate_checks(
             labels,
             changed_paths,
             workspace=workspace,
+            file_statuses=file_statuses,
         ),
     ):
         if check:
