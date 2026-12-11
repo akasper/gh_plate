@@ -20,16 +20,52 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from .state_store import CorruptStateError, load_strict, locked_json
+from .state_store import (
+    CorruptStateError,
+    IllegalTransition,
+    Machine,
+    load_strict,
+    locked_json,
+)
 
 OPS_DIR = Path(".agentic/scheduled_ops")
 RUNS_FILE = "runs.json"
 MARKER_BEGIN = "<!-- PLATE-SCHEDULED-OP:BEGIN -->"
 MARKER_END = "<!-- PLATE-SCHEDULED-OP:END -->"
+
+# Run status vocabulary (#1377). Legacy on-disk ``planned`` rows load as ``blocked``.
+RUN_MACHINE = Machine(
+    "scheduled_op_run",
+    states=("blocked", "running", "done", "failed", "cancelled", "superseded"),
+    initial="blocked",
+    terminal=("done", "failed", "cancelled", "superseded"),
+    table=[
+        ("running", "complete_ok", "done"),
+        ("running", "complete_error", "failed"),
+        ("running", "lease_expired", "failed"),
+        ("running", "cancel", "cancelled"),
+        ("blocked", "superseded", "superseded"),
+        ("blocked", "cancel", "cancelled"),
+    ],
+)
+
+_COMPLETE_STATUS_EVENTS: dict[str, str] = {
+    "done": "complete_ok",
+    "failed": "complete_error",
+    "cancelled": "cancel",
+}
+
+_OP_LEASE_BASE_SEC: dict[str, int] = {
+    "low": 1800,
+    "medium": 3600,
+    "high": 7200,
+    "critical": 10800,
+}
+DEFAULT_LEASE_SEC = 7200
 
 # Canonical op catalog (also mirrored as procedure JSON files)
 OPS_CATALOG: list[dict[str, Any]] = [
@@ -193,7 +229,7 @@ OPS_CATALOG: list[dict[str, Any]] = [
 class ScheduledOpRun:
     id: str
     op_id: str
-    status: str = "planned"  # planned | running | done | blocked | cancelled
+    status: str = "blocked"  # blocked | running | done | failed | cancelled | superseded
     dry_run: bool = True
     requires_human: bool = False
     checkpoint_id: str | None = None
@@ -202,6 +238,7 @@ class ScheduledOpRun:
     created_at: str = ""
     updated_at: str = ""
     completed_at: str | None = None
+    lease_until: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -230,17 +267,122 @@ def _normalize_store(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _parse_iso(ts: str) -> datetime:
+    text = str(ts).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    return datetime.fromisoformat(text)
+
+
+def _effective_status(status: str | None) -> str:
+    if status == "planned":
+        return "blocked"
+    return str(status or "blocked")
+
+
+def _normalize_legacy_run(run: dict[str, Any]) -> None:
+    if run.get("status") == "planned":
+        run["status"] = "blocked"
+
+
+def _lease_seconds_for_op(op_id: str) -> int:
+    op = get_op(op_id)
+    risk = str(op.get("risk_level") or "medium").lower() if op else "medium"
+    base = _OP_LEASE_BASE_SEC.get(risk, DEFAULT_LEASE_SEC)
+    return max(300, int(base) * 2)
+
+
+def _transition_run(run: dict[str, Any], event: str, ts: str) -> str:
+    cur = _effective_status(run.get("status"))
+    new = RUN_MACHINE.next(cur, event)
+    run["status"] = new
+    run["updated_at"] = ts
+    if new in RUN_MACHINE.terminal:
+        run["completed_at"] = ts
+    return new
+
+
+def _reap_runs(runs: list[dict[str, Any]], now: datetime) -> bool:
+    changed = False
+    ts = now.isoformat()
+    for run in runs:
+        if _effective_status(run.get("status")) != "running":
+            continue
+        lease = run.get("lease_until")
+        if not lease:
+            continue
+        if _parse_iso(str(lease)) < now:
+            _transition_run(run, "lease_expired", ts)
+            changed = True
+    return changed
+
+
+def _prepare_store(data: dict[str, Any]) -> None:
+    _normalize_store(data)
+    for run in data.get("runs") or []:
+        if isinstance(run, dict):
+            _normalize_legacy_run(run)
+    _reap_runs(list(data.get("runs") or []), datetime.now(timezone.utc))
+
+
+def _find_holding_lease(data: dict[str, Any], op_id: str) -> dict[str, Any] | None:
+    now = datetime.now(timezone.utc)
+    for run in reversed(list(data.get("runs") or [])):
+        if run.get("op_id") != op_id:
+            continue
+        if _effective_status(run.get("status")) != "running":
+            continue
+        lease = run.get("lease_until")
+        if lease and _parse_iso(str(lease)) > now:
+            return run
+    return None
+
+
+def _supersede_blocked_for_op(data: dict[str, Any], op_id: str, ts: str) -> None:
+    for run in data.get("runs") or []:
+        if run.get("op_id") != op_id:
+            continue
+        if _effective_status(run.get("status")) != "blocked":
+            continue
+        try:
+            _transition_run(run, "superseded", ts)
+        except IllegalTransition:
+            continue
+
+
+def _update_last_run_if_eligible(data: dict[str, Any], run: dict[str, Any]) -> None:
+    if _effective_status(run.get("status")) == "blocked":
+        return
+    data["last_run_by_op"][str(run["op_id"])] = {
+        "run_id": run.get("id"),
+        "at": run.get("updated_at") or run.get("created_at"),
+        "dry_run": run.get("dry_run"),
+        "status": run.get("status"),
+    }
+
+
 def _load(base: Path | None = None) -> dict[str, Any]:
+    """Load runs store under lock; reaps expired leases and persists if needed."""
     path = _store_path(base)
     if not path.exists():
         return _empty_store()
-    data = load_strict(path)
-    if not isinstance(data, dict):
-        raise CorruptStateError(f"expected JSON object at {path}")
-    return _normalize_store(data)
+    with locked_json(path, missing_factory=_empty_store) as data:
+        _prepare_store(data)
+        return _normalize_store(dict(data))
+
+
+def _mutate_store(
+    base: Path | None,
+    mutator: Callable[[dict[str, Any]], Any],
+) -> Any:
+    path = _store_path(base)
+    with locked_json(path, missing_factory=_empty_store) as data:
+        _prepare_store(data)
+        return mutator(data)
 
 
 def _save(data: dict[str, Any], base: Path | None = None) -> Path:
+    """Replace store contents under lock (#1368 / #1377)."""
     path = _store_path(base)
 
     with locked_json(path, missing_factory=_empty_store) as stored:
@@ -661,6 +803,11 @@ def run_scheduled_op(
 
     ts = _now()
     merged_notes = list(budget_notes) + list(reasons) + ([note] if note else [])
+    lease_until: str | None = None
+    if not blocked and not dry_run:
+        lease_until = (
+            datetime.now(timezone.utc) + timedelta(seconds=_lease_seconds_for_op(op_id))
+        ).isoformat()
     run = ScheduledOpRun(
         id=f"sop-{uuid.uuid4().hex[:10]}",
         op_id=op_id,
@@ -673,6 +820,7 @@ def run_scheduled_op(
         created_at=ts,
         updated_at=ts,
         completed_at=ts if (dry_run and not blocked) else None,
+        lease_until=lease_until,
         metadata={
             "risk_tolerance": risk_tolerance,
             "approved": approved,
@@ -692,16 +840,32 @@ def run_scheduled_op(
             run.notes.append(f"shadow preview {shadow_id} attached")
         run.status = "done"
 
-    data = _load(base_dir)
-    data["runs"].append(run.to_dict())
-    if not blocked:
-        data["last_run_by_op"][op_id] = {
-            "run_id": run.id,
-            "at": ts,
-            "dry_run": dry_run,
-            "status": run.status,
-        }
-    _save(data, base_dir)
+    run_row = run.to_dict()
+    lease_refusal: dict[str, Any] | None = None
+
+    def _persist(data: dict[str, Any]) -> None:
+        nonlocal lease_refusal
+        if not blocked and not dry_run:
+            holder = _find_holding_lease(data, op_id)
+            if holder:
+                lease_refusal = {
+                    "ok": False,
+                    "blocked": True,
+                    "error": f"op {op_id} already has a live run",
+                    "reason": f"lease held until {holder.get('lease_until')}",
+                    "existing_run_id": holder.get("id"),
+                    "lease_until": holder.get("lease_until"),
+                    "run": dict(holder),
+                }
+                return
+        _supersede_blocked_for_op(data, op_id, ts)
+        data["runs"].append(run_row)
+        if not blocked:
+            _update_last_run_if_eligible(data, run_row)
+
+    _mutate_store(base_dir, _persist)
+    if lease_refusal is not None:
+        return lease_refusal
 
     out: dict[str, Any] = {
         "ok": not blocked,
@@ -847,17 +1011,18 @@ def run_scheduled_op(
             fleet_out = {"ok": False, "error": str(exc)}
         out["fleet_dispatch"] = fleet_out
         if fleet_out.get("handoff_id"):
-            # Persist handoff id on the run record
-            data2 = _load(base_dir)
-            for r in data2.get("runs") or []:
-                if r.get("id") == run.id:
-                    meta = dict(r.get("metadata") or {})
-                    meta["fleet_handoff_id"] = fleet_out.get("handoff_id")
-                    r["metadata"] = meta
-                    r["updated_at"] = _now()
-                    out["run"] = r
-                    break
-            _save(data2, base_dir)
+
+            def _attach_handoff(data: dict[str, Any]) -> None:
+                for r in data.get("runs") or []:
+                    if r.get("id") == run.id:
+                        meta = dict(r.get("metadata") or {})
+                        meta["fleet_handoff_id"] = fleet_out.get("handoff_id")
+                        r["metadata"] = meta
+                        r["updated_at"] = _now()
+                        out["run"] = dict(r)
+                        break
+
+            _mutate_store(base_dir, _attach_handoff)
             out.setdefault("notes", [])
             if isinstance(out["notes"], list):
                 out["notes"].append(
@@ -887,28 +1052,54 @@ def complete_op_run(
     note: str = "",
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    data = _load(base_dir)
-    found = None
-    for r in data["runs"]:
-        if r.get("id") == run_id:
-            found = r
-            break
-    if not found:
-        return {"ok": False, "error": f"run not found: {run_id}"}
-    found["status"] = status
-    found["updated_at"] = _now()
-    if status in ("done", "cancelled", "blocked"):
-        found["completed_at"] = _now()
-    if note:
-        found.setdefault("notes", []).append(note)
-    data["last_run_by_op"][found["op_id"]] = {
-        "run_id": run_id,
-        "at": found["updated_at"],
-        "dry_run": found.get("dry_run"),
-        "status": status,
-    }
-    _save(data, base_dir)
-    return {"ok": True, "run": found}
+    event = _COMPLETE_STATUS_EVENTS.get(status)
+    if not event:
+        return {
+            "ok": False,
+            "error": f"unknown completion status: {status!r}",
+            "allowed": sorted(_COMPLETE_STATUS_EVENTS),
+        }
+
+    result: dict[str, Any] = {"ok": False}
+
+    def _complete(data: dict[str, Any]) -> None:
+        found: dict[str, Any] | None = None
+        for r in data.get("runs") or []:
+            if r.get("id") == run_id:
+                found = r
+                break
+        if not found:
+            result.update({"error": f"run not found: {run_id}"})
+            return
+        cur = _effective_status(found.get("status"))
+        if cur in RUN_MACHINE.terminal:
+            result.update(
+                {
+                    "error": f"cannot complete from terminal state {cur!r}",
+                    "run": dict(found),
+                }
+            )
+            return
+        ts = _now()
+        try:
+            _transition_run(found, event, ts)
+        except IllegalTransition as exc:
+            result.update(
+                {
+                    "error": str(exc),
+                    "run": dict(found),
+                    "from_state": cur,
+                    "requested_status": status,
+                }
+            )
+            return
+        if note:
+            found.setdefault("notes", []).append(note)
+        _update_last_run_if_eligible(data, found)
+        result.update({"ok": True, "run": dict(found)})
+
+    _mutate_store(base_dir, _complete)
+    return result
 
 
 def list_op_runs(
@@ -918,14 +1109,19 @@ def list_op_runs(
     limit: int = 50,
     base_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    out = []
-    for r in _load(base_dir).get("runs") or []:
-        if op_id and r.get("op_id") != op_id:
-            continue
-        if status and status != "all" and r.get("status") != status:
-            continue
-        out.append(r)
-    return out[: max(1, int(limit or 50))]
+    collected: list[dict[str, Any]] = []
+
+    def _collect(data: dict[str, Any]) -> None:
+        for r in data.get("runs") or []:
+            if op_id and r.get("op_id") != op_id:
+                continue
+            st = _effective_status(r.get("status"))
+            if status and status != "all" and st != _effective_status(status):
+                continue
+            collected.append(dict(r))
+
+    _mutate_store(base_dir, _collect)
+    return collected[: max(1, int(limit or 50))]
 
 
 def last_runs(base_dir: Path | None = None) -> dict[str, Any]:
@@ -1005,7 +1201,8 @@ def ops_feed_items(
     """Feed: only active/blocked scheduled op *runs* (not the full gated catalog)."""
     items = []
     for r in list_op_runs(status="all", limit=limit * 2, base_dir=base_dir):
-        if r.get("status") not in ("blocked", "running", "planned"):
+        st = _effective_status(r.get("status"))
+        if st not in ("blocked", "running"):
             continue
         oid = r.get("op_id")
         full = get_op(str(oid)) or {"id": oid, "description": oid, "risk_level": "medium"}
