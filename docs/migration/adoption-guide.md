@@ -39,6 +39,14 @@ Full public install notes: root `README.md` (Quick Start → Install versions). 
    MCP: `plate_adoption_session` with `action=start`.  
    While the session is active, `plate_what_next` ranks priority `adoption_session` (#957).
 
+   Session marker rules (#1396): non-force start after **completed** exits **1**
+   (`session_completed_restart_requires_force`). Corrupt `session.json` refuses non-force
+   start (`marker_unreadable`; use `--force` to overwrite). Re-running
+   `--complete-session` with an explicit timestamp on an already-completed session
+   returns `illegal_transition`. Completing when `started_at` is missing returns
+   `no_session`. First-Q&A **apply** with a `suspected_seeded` offline marker requires
+   `--force` on the same `gh plate adopt` invocation.
+
 1. **Readiness status (status only, #935)**  
    ```bash
    gh plate adopt --json

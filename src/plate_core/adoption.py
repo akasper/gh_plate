@@ -8,12 +8,20 @@ report to drive import-payload + bootstrap --adopt + first Q&A seed in order
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from .payload_surface import resolve_local_goals_wiki
 from .health import bootstrap_adopt_apply_command
+from .state_store import (
+    IllegalTransition,
+    Machine,
+    assert_terminal_states_have_no_outgoing,
+    file_lock,
+)
 
 # Shared catalog with bootstrap seed-initial-questions (#153 / #949).
 STARTER_QUESTIONS: list[dict[str, str]] = [
@@ -45,6 +53,143 @@ STARTER_QUESTIONS: list[dict[str, str]] = [
 _FIRST_QA_MARKER = Path(".agentic") / "adoption" / "first_qa_seed.json"
 _SESSION_MARKER = Path(".agentic") / "adoption" / "session.json"
 _TARGET_MINUTES = 30
+
+# Explicit adoption session + first-Q&A seed machines (#1396).
+SESSION_STATES_DOC = "absent | active | completed"
+FIRST_QA_STATES_DOC = "unseeded | seeded | marker_unreadable"
+
+ADOPTION_SESSION_MACHINE = Machine(
+    name="adoption_session",
+    states=("absent", "active", "completed"),
+    initial="absent",
+    terminal=("completed",),
+    table=(
+        ("absent", "start", "active"),
+        ("active", "force_start", "active"),
+        ("active", "complete", "completed"),
+    ),
+)
+FIRST_QA_SEED_MACHINE = Machine(
+    name="first_qa_seed",
+    states=("unseeded", "seeded", "marker_unreadable"),
+    initial="unseeded",
+    terminal=("seeded",),
+    table=(
+        ("unseeded", "seed", "seeded"),
+        ("marker_unreadable", "seed", "seeded"),
+    ),
+)
+assert_terminal_states_have_no_outgoing(ADOPTION_SESSION_MACHINE)
+assert_terminal_states_have_no_outgoing(FIRST_QA_SEED_MACHINE)
+
+
+def adoption_session_transition(current: str, event: str) -> str:
+    """Apply one session event; raises ``IllegalTransition`` when illegal."""
+    return ADOPTION_SESSION_MACHINE.next(current, event)
+
+
+def first_qa_seed_transition(current: str, event: str) -> str:
+    """Apply one first-Q&A seed event; raises ``IllegalTransition`` when illegal."""
+    return FIRST_QA_SEED_MACHINE.next(current, event)
+
+
+def _session_state_from_payload(data: dict[str, Any] | None) -> str:
+    if not data:
+        return "absent"
+    if data.get("finished_at"):
+        return "completed"
+    if data.get("started_at"):
+        return "active"
+    return "absent"
+
+
+def _load_session_marker_path(marker: Path) -> tuple[str, dict[str, Any] | None]:
+    if not marker.is_file():
+        return "absent", None
+    try:
+        raw = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "marker_unreadable", None
+    if not isinstance(raw, dict):
+        return "marker_unreadable", None
+    return _session_state_from_payload(raw), raw
+
+
+def _load_session_marker(root: Path) -> tuple[str, dict[str, Any] | None]:
+    return _load_session_marker_path(root / _SESSION_MARKER)
+
+
+def _first_qa_state_from_payload(data: dict[str, Any] | None) -> str:
+    if not data:
+        return "unseeded"
+    if data.get("seeded") is True:
+        return "seeded"
+    return "unseeded"
+
+
+def _load_first_qa_marker_path(marker: Path) -> tuple[str, dict[str, Any] | None]:
+    if not marker.is_file():
+        return "unseeded", None
+    try:
+        raw = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "marker_unreadable", None
+    if not isinstance(raw, dict):
+        return "marker_unreadable", None
+    return _first_qa_state_from_payload(raw), raw
+
+
+def _load_first_qa_marker(root: Path) -> tuple[str, dict[str, Any] | None]:
+    return _load_first_qa_marker_path(root / _FIRST_QA_MARKER)
+
+
+def derive_adoption_readiness_phase(
+    *,
+    plate_ok: bool,
+    core_ready: bool,
+    first_qa_seeded: bool,
+) -> str:
+    """Read-only readiness tier used internally (#1396); mirrors assess_adoption_readiness."""
+    if not plate_ok:
+        return "missing_plate"
+    if not core_ready:
+        return "core_incomplete"
+    if not first_qa_seeded:
+        return "core_ready_unseeded"
+    return "core_ready_seeded"
+
+
+def _atomic_write_json_marker(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically persist adoption markers with a unique temp file (#1396 review)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f"{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _runner_succeeded(result: Any) -> bool:
+    if isinstance(result, dict):
+        if result.get("ok") is False:
+            return False
+        if result.get("error"):
+            return False
+    return True
 
 
 def _utc_now_iso() -> str:
@@ -298,34 +443,44 @@ def assess_adoption_readiness(
 
 
 def first_qa_seed_status(repo_root: str | Path | None = None) -> dict[str, Any]:
-    """Offline status of first Q&A seed marker (#949)."""
+    """Offline status of first Q&A seed marker (#949 / #1396)."""
     root = Path(repo_root or ".").resolve()
     marker = root / _FIRST_QA_MARKER
-    if not marker.is_file():
+    state, data = _load_first_qa_marker(root)
+    if state == "marker_unreadable":
         return {
             "seeded": False,
-            "marker_path": str(marker),
-            "count": 0,
-            "titles": [],
-        }
-    try:
-        data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {
-            "seeded": False,
+            "state": state,
             "marker_path": str(marker),
             "count": 0,
             "titles": [],
             "error": "marker_unreadable",
         }
-    titles = list(data.get("titles") or [])
+    if state == "unseeded":
+        titles = list((data or {}).get("titles") or []) if data else []
+        suspected = len(titles) >= 3
+        out: dict[str, Any] = {
+            "seeded": False,
+            "state": state,
+            "marker_path": str(marker),
+            "count": int((data or {}).get("count") or len(titles)),
+            "titles": titles,
+        }
+        if suspected:
+            out["suspected_seeded"] = True
+        if data:
+            out["applied_at"] = data.get("applied_at")
+            out["mode"] = data.get("mode")
+        return out
+    titles = list(data.get("titles") or []) if data else []
     return {
-        "seeded": bool(data.get("seeded")) or len(titles) >= 3,
+        "seeded": True,
+        "state": state,
         "marker_path": str(marker),
-        "count": int(data.get("count") or len(titles)),
+        "count": int(data.get("count") or len(titles)) if data else 0,
         "titles": titles,
-        "applied_at": data.get("applied_at"),
-        "mode": data.get("mode"),
+        "applied_at": (data or {}).get("applied_at"),
+        "mode": (data or {}).get("mode"),
     }
 
 
@@ -351,20 +506,34 @@ def write_first_qa_seed_marker(
     }
     if extra:
         payload.update(extra)
-    try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    except OSError as exc:
-        return {
-            "ok": False,
-            "marker_path": str(marker),
-            "error": str(exc),
-            "seeded": False,
-        }
+    with file_lock(marker):
+        prior_state, _prior = _load_first_qa_marker_path(marker)
+        if prior_state != "seeded":
+            try:
+                first_qa_seed_transition(prior_state, "seed")
+            except IllegalTransition as exc:
+                return {
+                    "ok": False,
+                    "marker_path": str(marker),
+                    "error": "illegal_transition",
+                    "detail": str(exc),
+                    "state": prior_state,
+                    "seeded": False,
+                }
+        try:
+            _atomic_write_json_marker(marker, payload)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "marker_path": str(marker),
+                "error": str(exc),
+                "seeded": False,
+            }
     return {
         "ok": True,
         "marker_path": str(marker),
         "seeded": True,
+        "state": "seeded",
         "count": len(title_list),
         "titles": title_list,
         "mode": mode,
@@ -375,6 +544,7 @@ def plan_first_qa_seed(
     repo_root: str | Path | None = None,
     *,
     apply: bool = False,
+    force: bool = False,
     runner: Callable[[dict[str, Any]], Any] | None = None,
     questions: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
@@ -449,6 +619,17 @@ def plan_first_qa_seed(
     if not apply:
         return plan
 
+    if status.get("suspected_seeded") and not force:
+        plan["ok"] = False
+        plan["mode"] = "apply"
+        plan["error"] = "suspected_seeded_requires_force"
+        plan["applied"] = False
+        plan["note"] = (
+            "Offline marker suggests prior seeding (titles without seeded:true). "
+            "Pass force=true to apply after verifying GitHub state."
+        )
+        return plan
+
     # Live apply path
     plan["mode"] = "apply"
     if runner is None:
@@ -470,8 +651,14 @@ def plan_first_qa_seed(
         plan["note"] = "Runner failed during first Q&A seed apply."
         return plan
 
-    # Write local marker so offline status shows seeded
-    write_first_qa_seed_marker(
+    if not _runner_succeeded(result):
+        plan["ok"] = False
+        plan["error"] = "runner_failed"
+        plan["runner_result"] = result
+        plan["note"] = "Runner returned failure; first Q&A seed marker not written."
+        return plan
+
+    marker_out = write_first_qa_seed_marker(
         root,
         titles=[q["title"] for q in catalog],
         mode="apply",
@@ -481,6 +668,12 @@ def plan_first_qa_seed(
             else str(result),
         },
     )
+    if not marker_out.get("ok"):
+        plan["ok"] = False
+        plan["applied"] = False
+        plan["error"] = marker_out.get("error") or "marker_write_failed"
+        plan["note"] = "Runner succeeded but local first Q&A seed marker write failed."
+        return plan
     plan["applied"] = True
     plan["runner_result"] = result
     plan["already_seeded"] = True
@@ -513,19 +706,23 @@ def adoption_session_status(repo_root: str | Path | None = None) -> dict[str, An
         base["first_qa_seeded"] = (readiness.get("first_qa") or {}).get("seeded")
         base["estimated_minutes_remaining"] = readiness.get("estimated_minutes_remaining")
 
-    if not marker.is_file():
+    state, data = _load_session_marker_path(marker)
+    if state == "absent":
+        base["session_state"] = state
         base["note"] = "No adoption session started. Use gh plate adopt --start-session."
         base["next_command"] = "gh plate adopt --start-session --json"
         return base
 
-    try:
-        data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    if state == "marker_unreadable":
         base["ok"] = False
-        base["error"] = str(exc)
+        base["error"] = "marker_unreadable"
+        base["session_state"] = state
         base["note"] = "Session marker unreadable."
+        base["next_command"] = "gh plate adopt --start-session --force --json"
         return base
 
+    assert data is not None
+    base["session_state"] = state
     started = data.get("started_at")
     finished = data.get("finished_at")
     base["started_at"] = started
@@ -561,51 +758,121 @@ def start_adoption_session(
     force: bool = False,
     now_iso: str | None = None,
 ) -> dict[str, Any]:
-    """Start local adoption wall-clock session (#955). No network."""
+    """Start local adoption wall-clock session (#955 / #1396). No network."""
     root = Path(repo_root or ".").resolve()
     marker = root / _SESSION_MARKER
-    if marker.is_file() and not force:
-        try:
-            existing = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            existing = {}
-        if existing.get("started_at") and not existing.get("finished_at"):
+    started_at = now_iso or _utc_now_iso()
+
+    with file_lock(marker):
+        state, existing = _load_session_marker_path(marker)
+
+        if state == "marker_unreadable" and not force:
+            return {
+                "ok": False,
+                "started": False,
+                "error": "marker_unreadable",
+                "session_state": state,
+                "repo_root": str(root),
+                "marker_path": str(marker),
+                "next_command": "gh plate adopt --start-session --force --json",
+                "note": "Session marker unreadable; pass force=true to overwrite.",
+                "related_issues": ["#955", "#633", "#1396"],
+            }
+
+        if state == "active" and not force:
             return {
                 "ok": True,
                 "started": False,
                 "already_active": True,
+                "session_state": state,
                 "repo_root": str(root),
                 "marker_path": str(marker),
-                "started_at": existing.get("started_at"),
+                "started_at": (existing or {}).get("started_at"),
                 "note": "Session already active; pass force=true to restart.",
                 "next_command": "gh plate adopt --session-status --json",
-                "related_issues": ["#955", "#633"],
+                "related_issues": ["#955", "#633", "#1396"],
             }
 
-    started_at = now_iso or _utc_now_iso()
-    payload = {
-        "started_at": started_at,
-        "finished_at": None,
-        "target_minutes": _TARGET_MINUTES,
-        "mode": "start",
-    }
-    try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    except OSError as exc:
-        return {
-            "ok": False,
-            "started": False,
-            "error": str(exc),
-            "repo_root": str(root),
-            "marker_path": str(marker),
+        if state == "completed" and not force:
+            return {
+                "ok": False,
+                "started": False,
+                "error": "session_completed_restart_requires_force",
+                "session_state": state,
+                "repo_root": str(root),
+                "marker_path": str(marker),
+                "started_at": (existing or {}).get("started_at"),
+                "finished_at": (existing or {}).get("finished_at"),
+                "note": "Session already completed; pass force=true to start a new timer.",
+                "next_command": "gh plate adopt --start-session --force --json",
+                "related_issues": ["#955", "#633", "#1396"],
+            }
+
+        if state == "marker_unreadable":
+            transition_from = "absent"
+        elif state == "completed" and force:
+            transition_from = None
+        else:
+            transition_from = state
+        event = "force_start" if state == "active" and force else "start"
+        if transition_from is not None:
+            try:
+                adoption_session_transition(transition_from, event)
+            except IllegalTransition as exc:
+                return {
+                    "ok": False,
+                    "started": False,
+                    "error": "illegal_transition",
+                    "detail": str(exc),
+                    "session_state": state,
+                    "repo_root": str(root),
+                    "marker_path": str(marker),
+                }
+
+        start_history: list[dict[str, Any]] = []
+        history_note: str | None = None
+        if existing:
+            start_history = list(existing.get("start_history") or [])
+        elif state == "marker_unreadable":
+            history_note = "prior_history_lost_unreadable_marker"
+
+        if force and existing and existing.get("started_at"):
+            start_history.append(
+                {
+                    "started_at": existing.get("started_at"),
+                    "finished_at": existing.get("finished_at"),
+                    "duration_minutes": existing.get("duration_minutes"),
+                }
+            )
+
+        payload: dict[str, Any] = {
+            "started_at": started_at,
+            "finished_at": None,
+            "target_minutes": _TARGET_MINUTES,
+            "mode": "force_start" if event == "force_start" else "start",
+            "session_state": "active",
         }
+        if start_history:
+            payload["start_history"] = start_history
+        if history_note:
+            payload["start_history_note"] = history_note
+        try:
+            _atomic_write_json_marker(marker, payload)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "started": False,
+                "error": str(exc),
+                "repo_root": str(root),
+                "marker_path": str(marker),
+            }
 
     readiness = assess_adoption_readiness(root, include_optional=False)
     return {
         "ok": True,
         "started": True,
         "already_active": False,
+        "session_state": "active",
         "repo_root": str(root),
         "marker_path": str(marker),
         "started_at": started_at,
@@ -617,7 +884,7 @@ def start_adoption_session(
             "Adoption session started. Run import-payload/bootstrap/first-qa, "
             "then gh plate adopt --complete-session --json (#955)."
         ),
-        "related_issues": ["#955", "#633", "#935", "#654"],
+        "related_issues": ["#955", "#633", "#935", "#654", "#1396"],
         "ask_user_question": {
             "question": "Adoption session started — continue under-30m onboarding?",
             "options": [
@@ -660,134 +927,184 @@ def complete_adoption_session(
     now_iso: str | None = None,
     require_core_ready: bool = False,
 ) -> dict[str, Any]:
-    """Complete adoption session and record duration vs 30m budget (#955)."""
+    """Complete adoption session and record duration vs 30m budget (#955 / #1396)."""
     root = Path(repo_root or ".").resolve()
     marker = root / _SESSION_MARKER
-    if not marker.is_file():
-        return {
-            "ok": False,
-            "completed": False,
-            "error": "no_session",
-            "repo_root": str(root),
-            "marker_path": str(marker),
-            "next_command": "gh plate adopt --start-session --json",
-            "note": "No session to complete. Start with gh plate adopt --start-session.",
-            "related_issues": ["#955", "#633", "#1003"],
-        }
-
-    try:
-        data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return {
-            "ok": False,
-            "completed": False,
-            "error": str(exc),
-            "repo_root": str(root),
-            "next_command": "gh plate adopt --start-session --force --json",
-        }
-
-    if data.get("finished_at") and not now_iso:
-        # already complete — return snapshot with residual next_command
-        core_ready = bool(data.get("core_ready"))
-        first_qa = bool(data.get("first_qa_seeded"))
-        readiness = None
-        if not core_ready:
-            try:
-                readiness = assess_adoption_readiness(root, include_optional=False)
-                core_ready = bool(readiness.get("core_ready"))
-                first_qa = bool((readiness.get("first_qa") or {}).get("seeded"))
-            except Exception:  # noqa: BLE001
-                readiness = None
-        return {
-            "ok": True,
-            "completed": True,
-            "already_completed": True,
-            "repo_root": str(root),
-            "marker_path": str(marker),
-            "started_at": data.get("started_at"),
-            "finished_at": data.get("finished_at"),
-            "duration_minutes": data.get("duration_minutes"),
-            "within_30m": data.get("within_30m"),
-            "core_ready": core_ready,
-            "first_qa_seeded": first_qa,
-            "next_command": _session_complete_next_command(
-                core_ready=core_ready,
-                first_qa_seeded=first_qa,
-                readiness=readiness,
-            ),
-            "note": "Session already completed.",
-            "session": data,
-            "related_issues": ["#955", "#633", "#1003"],
-        }
-
-    started_at = data.get("started_at")
-    start_dt = _parse_iso(str(started_at) if started_at else None)
     finished_at = now_iso or _utc_now_iso()
-    end_dt = _parse_iso(finished_at) or datetime.now(timezone.utc)
-    if start_dt is None:
-        return {
-            "ok": False,
-            "completed": False,
-            "error": "invalid_started_at",
-            "repo_root": str(root),
-            "session": data,
-        }
-
-    duration = (end_dt.astimezone(timezone.utc) - start_dt.astimezone(timezone.utc)).total_seconds() / 60.0
-    duration_minutes = round(duration, 2)
-    within = duration_minutes <= _TARGET_MINUTES
-
     readiness = assess_adoption_readiness(root, include_optional=False)
-    core_ready = bool(readiness.get("core_ready"))
-    first_qa = bool((readiness.get("first_qa") or {}).get("seeded"))
+    core_ready_live = bool(readiness.get("core_ready"))
+    first_qa_live = bool((readiness.get("first_qa") or {}).get("seeded"))
 
-    if require_core_ready and not core_ready:
-        return {
-            "ok": False,
-            "completed": False,
-            "error": "core_not_ready",
-            "repo_root": str(root),
-            "core_ready": core_ready,
-            "first_qa_seeded": first_qa,
-            "elapsed_minutes": duration_minutes,
-            "next_command": _session_complete_next_command(
-                core_ready=core_ready,
-                first_qa_seeded=first_qa,
-                readiness=readiness,
-            ),
-            "note": "Session not completed: core_ready is false (require_core_ready).",
-            "related_issues": ["#955", "#633", "#1003"],
-        }
+    with file_lock(marker):
+        state, data = _load_session_marker_path(marker)
 
-    payload = {
-        "started_at": started_at,
-        "finished_at": finished_at,
-        "duration_minutes": duration_minutes,
-        "within_30m": within,
-        "target_minutes": _TARGET_MINUTES,
-        "core_ready": core_ready,
-        "first_qa_seeded": first_qa,
-        "mode": "complete",
-    }
-    try:
-        marker.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    except OSError as exc:
-        return {
-            "ok": False,
-            "completed": False,
-            "error": str(exc),
-            "repo_root": str(root),
+        if state == "absent" or (data is not None and not data.get("started_at")):
+            return {
+                "ok": False,
+                "completed": False,
+                "error": "no_session",
+                "session_state": "absent" if state == "absent" else state,
+                "repo_root": str(root),
+                "marker_path": str(marker),
+                "next_command": "gh plate adopt --start-session --json",
+                "note": "No session to complete. Start with gh plate adopt --start-session.",
+                "related_issues": ["#955", "#633", "#1003", "#1396"],
+            }
+
+        if state == "marker_unreadable":
+            return {
+                "ok": False,
+                "completed": False,
+                "error": "marker_unreadable",
+                "session_state": state,
+                "repo_root": str(root),
+                "marker_path": str(marker),
+                "next_command": "gh plate adopt --start-session --force --json",
+                "related_issues": ["#955", "#633", "#1396"],
+            }
+
+        assert data is not None
+
+        if state == "completed":
+            if now_iso:
+                return {
+                    "ok": False,
+                    "completed": False,
+                    "error": "illegal_transition",
+                    "session_state": state,
+                    "repo_root": str(root),
+                    "marker_path": str(marker),
+                    "note": "Session already completed; cannot re-complete with an explicit timestamp.",
+                    "related_issues": ["#1396"],
+                }
+            core_ready = bool(data.get("core_ready"))
+            first_qa = bool(data.get("first_qa_seeded"))
+            live_readiness: dict[str, Any] | None = None
+            if not core_ready:
+                core_ready = core_ready_live
+                first_qa = first_qa_live
+                live_readiness = readiness
+            return {
+                "ok": True,
+                "completed": True,
+                "already_completed": True,
+                "session_state": state,
+                "repo_root": str(root),
+                "marker_path": str(marker),
+                "started_at": data.get("started_at"),
+                "finished_at": data.get("finished_at"),
+                "duration_minutes": data.get("duration_minutes"),
+                "within_30m": data.get("within_30m"),
+                "core_ready": core_ready,
+                "first_qa_seeded": first_qa,
+                "next_command": _session_complete_next_command(
+                    core_ready=core_ready,
+                    first_qa_seeded=first_qa,
+                    readiness=live_readiness,
+                ),
+                "note": "Session already completed.",
+                "session": data,
+                "related_issues": ["#955", "#633", "#1003", "#1396"],
+            }
+
+        if state != "active":
+            return {
+                "ok": False,
+                "completed": False,
+                "error": "illegal_transition",
+                "session_state": state,
+                "repo_root": str(root),
+                "marker_path": str(marker),
+                "note": f"Cannot complete session from state {state!r}.",
+                "related_issues": ["#1396"],
+            }
+
+        try:
+            adoption_session_transition(state, "complete")
+        except IllegalTransition as exc:
+            return {
+                "ok": False,
+                "completed": False,
+                "error": "illegal_transition",
+                "detail": str(exc),
+                "session_state": state,
+                "repo_root": str(root),
+                "marker_path": str(marker),
+            }
+
+        started_at = data.get("started_at")
+        start_dt = _parse_iso(str(started_at) if started_at else None)
+        end_dt = _parse_iso(finished_at) or datetime.now(timezone.utc)
+        if start_dt is None:
+            return {
+                "ok": False,
+                "completed": False,
+                "error": "no_session",
+                "session_state": state,
+                "repo_root": str(root),
+                "session": data,
+            }
+
+        duration = (
+            end_dt.astimezone(timezone.utc) - start_dt.astimezone(timezone.utc)
+        ).total_seconds() / 60.0
+        duration_minutes = round(duration, 2)
+        within = duration_minutes <= _TARGET_MINUTES
+
+        if require_core_ready and not core_ready_live:
+            return {
+                "ok": False,
+                "completed": False,
+                "error": "core_not_ready",
+                "session_state": "active",
+                "repo_root": str(root),
+                "core_ready": core_ready_live,
+                "first_qa_seeded": first_qa_live,
+                "elapsed_minutes": duration_minutes,
+                "next_command": _session_complete_next_command(
+                    core_ready=core_ready_live,
+                    first_qa_seeded=first_qa_live,
+                    readiness=readiness,
+                ),
+                "note": "Session not completed: core_ready is false (require_core_ready).",
+                "related_issues": ["#955", "#633", "#1003", "#1396"],
+            }
+
+        payload = {
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "duration_minutes": duration_minutes,
+            "within_30m": within,
+            "target_minutes": _TARGET_MINUTES,
+            "core_ready": core_ready_live,
+            "first_qa_seeded": first_qa_live,
+            "mode": "complete",
+            "session_state": "completed",
         }
+        if data.get("start_history"):
+            payload["start_history"] = data["start_history"]
+        if data.get("start_history_note"):
+            payload["start_history_note"] = data["start_history_note"]
+        try:
+            _atomic_write_json_marker(marker, payload)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "completed": False,
+                "error": str(exc),
+                "repo_root": str(root),
+            }
 
     next_cmd = _session_complete_next_command(
-        core_ready=core_ready,
-        first_qa_seeded=first_qa,
+        core_ready=core_ready_live,
+        first_qa_seeded=first_qa_live,
         readiness=readiness,
     )
     return {
         "ok": True,
         "completed": True,
         "already_completed": False,
+        "session_state": "completed",
         "repo_root": str(root),
         "marker_path": str(marker),
         "started_at": started_at,
@@ -795,8 +1112,8 @@ def complete_adoption_session(
         "duration_minutes": duration_minutes,
         "within_30m": within,
         "target_minutes": _TARGET_MINUTES,
-        "core_ready": core_ready,
-        "first_qa_seeded": first_qa,
+        "core_ready": core_ready_live,
+        "first_qa_seeded": first_qa_live,
         "session": payload,
         "next_command": next_cmd,
         "note": (
@@ -804,7 +1121,7 @@ def complete_adoption_session(
             f"(target {_TARGET_MINUTES}m, within_30m={within}). "
             f"Next: `{next_cmd}` (#1003)."
         ),
-        "related_issues": ["#955", "#633", "#935", "#654", "#1000", "#1003"],
+        "related_issues": ["#955", "#633", "#935", "#654", "#1000", "#1003", "#1396"],
         "ask_user_question": {
             "question": f"Adoption finished in {duration_minutes}m (within_30m={within}). Next?",
             "options": [
