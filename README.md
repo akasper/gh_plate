@@ -93,6 +93,7 @@ gh plate release status
 gh plate adopt --json
 gh plate self-migrate --verify --json
 gh plate epic status --repo akasper/plate --json
+gh plate issue timeline 1423 --repo akasper/plate --json
 gh plate bootstrap --repo OWNER/REPO --adopt --json
 gh plate pr babysit 112 --repo akasper/plate --json
 ```
@@ -104,7 +105,7 @@ The `gh plate` extension is published from a dedicated thin repository (`akasper
 ```sh
 # In a supported CLI agent session (e.g. Copilot CLI):
 /mcp connect /absolute/path/to/plate/plate-mcp
-# Then call tools: plate_health, plate_epic_status, plate_features, plate_bootstrap, plate_plan_epic, plate_pr_babysit, plate_resolve_review_thread, plate_agents, plate_agent, plate_skills, plate_skill
+# Then call tools: plate_health, plate_epic_status, plate_issue_timeline, plate_features, plate_bootstrap, plate_plan_epic, plate_pr_babysit, plate_resolve_review_thread, plate_agents, plate_agent, plate_skills, plate_skill
 ```
 
 ### As a CLI agent plugin (Copilot CLI, Grok Build, and other standards-compliant CLIs)
