@@ -541,25 +541,39 @@ jobs:
            github.event_name == 'pull_request_review' ||
            github.event_name == 'pull_request_review_comment') &&
           steps.feature_labels.outputs.is_feature == 'true'
-        uses: actions/github-script@v8
-        with:
-          script: |
-            const files = await github.paginate(github.rest.pulls.listFiles, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: context.payload.pull_request.number,
-              per_page: 100,
-            });
-            const changed = files
-              .filter((file) => file.status !== 'removed')
-              .map((file) => file.filename);
-            core.info(`Changed files:\n${changed.join('\n')}`);
-            const fragmentPath = /^\.agentic\/releases\/(?:unreleased|epic-\d+-[^\/]+)\/[^\/]+\.json$/i;
-            const hasReleaseChangeFile = changed.some((file) => fragmentPath.test(file));
-            if (!hasReleaseChangeFile) {
-                          core.setFailed('Feature and Hardening pull requests must include a release fragment JSON under .agentic/releases/unreleased/<slug>.json or .agentic/releases/epic-<NNN>-<slug>/<file>.json. See .agentic/releases/unreleased/README.md for the required schema. If this PR is not a Feature or Hardening PR, remove the type label.');
-                        }
-
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PLATE_GATES_RUNTIME_UNAVAILABLE: ${{ vars.PLATE_GATES_RUNTIME_UNAVAILABLE }}
+        run: |
+          # pr-gates failure marker: release fragment JSON
+          set -euo pipefail
+          pr_number="${{ github.event.pull_request.number }}"
+          labels="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}" --jq '[.labels[].name] | join(",")')"
+          run_release_fragment_gate() {
+            python3 -m plate_core.pr_release_fragment_gate \
+              --labels "${labels}" \
+              --pr-number "${pr_number}" \
+              --workspace "${GITHUB_WORKSPACE}"
+          }
+          if [ -d "${GITHUB_WORKSPACE}/src/plate_core" ]; then
+            export PYTHONPATH="${GITHUB_WORKSPACE}/src"
+            run_release_fragment_gate
+          elif python3 -c "import plate_core.pr_release_fragment_gate" 2>/dev/null; then
+            run_release_fragment_gate
+          else
+            python3 -m pip install --quiet --disable-pip-version-check "plate-core==0.12.1" || true
+            if python3 -c "import plate_core.pr_release_fragment_gate" 2>/dev/null; then
+              run_release_fragment_gate
+            else
+              if [ "${PLATE_GATES_RUNTIME_UNAVAILABLE:-}" = "warn" ]; then
+                echo "::warning title=Release fragment (warn-only)::plate-core runtime unavailable; gate downgraded by PLATE_GATES_RUNTIME_UNAVAILABLE=warn."
+              else
+                echo "::error title=Release fragment::plate-core runtime unavailable; install plate-core or set PLATE_GATES_RUNTIME_UNAVAILABLE=warn to downgrade."
+                exit 1
+              fi
+            fi
+          fi
 
       - name: Gate — Feature release fragment (skip notice)
         if: |

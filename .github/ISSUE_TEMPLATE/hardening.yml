@@ -1,5 +1,5 @@
 name: Hardening
-description: Standalone tests, CI reliability, isolation, or safety work that adds no product capability.
+description: "Standalone tests, CI reliability, isolation, or safety work that adds no product capability."
 title: "[Hardening]: "
 labels:
   - Hardening

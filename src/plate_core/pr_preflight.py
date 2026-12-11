@@ -246,6 +246,7 @@ def run_preflight(
         release_branch_mode=mode,
         release_track_branches=tracks if isinstance(tracks, dict) else {},
         release_window_open=rw_open,
+        workspace=root,
     )
     return preflight_report_dict(failures, expected_base=expected, labels=label_list)
 

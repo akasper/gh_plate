@@ -33,7 +33,19 @@ def _assert_parses(path: Path) -> None:
             raise AssertionError(f"{path}: unexpected YAML root type {type(doc)}")
 
 
+ISSUE_TEMPLATE_DIRS = (
+    REPO_ROOT / ".github" / "ISSUE_TEMPLATE",
+    PAYLOAD_ROOT / ".github" / "ISSUE_TEMPLATE",
+)
+
+
 class TemplateYamlParse1576Tests(unittest.TestCase):
+    def test_all_issue_templates_parse_as_yaml(self):
+        for root in ISSUE_TEMPLATE_DIRS:
+            for path in sorted(root.glob("*.yml")):
+                with self.subTest(path=path.relative_to(REPO_ROOT).as_posix()):
+                    _assert_parses(path)
+
     def test_repo_github_yaml_files_parse(self):
         roots = [REPO_ROOT / ".github"]
         for path in _yaml_paths(*roots):

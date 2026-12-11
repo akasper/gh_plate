@@ -5,12 +5,18 @@ Uses ``pr_gates_closing`` and ``pr_gates_contract``; do not duplicate gate rules
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .pr_gates_closing import body_has_strict_closing_keyword, parse_strict_closing_issue_numbers
-from .pr_gates_contract import RELEASE_FRAGMENT_PATH_RE
+from .pr_gates_contract import (
+    HARDENING_RELEASE_FRAGMENT_FAILURE_LINES,
+    RELEASE_FRAGMENT_PATH_RE,
+    UNRELEASED_FRAGMENT_PATH_RE,
+)
 from .release import (
     RELEASE_INTEGRATION_BRANCHES,
     RELEASE_WINDOW_OPEN_LABEL,
@@ -142,18 +148,80 @@ def has_feature_release_fragment(changed_paths: list[str]) -> bool:
     return False
 
 
-def check_feature_release_fragment(labels: list[str], changed_paths: list[str]) -> GateFailure | None:
+def _fragment_change_type(payload: object | None) -> str:
+    if isinstance(payload, dict):
+        raw = payload.get("change_type")
+        if isinstance(raw, str):
+            return raw.strip().lower()
+    return ""
+
+
+def _load_fragment_payload(
+    path: str,
+    *,
+    workspace: Path | None,
+    fragment_payloads: dict[str, object] | None,
+) -> object | None:
+    if fragment_payloads is not None and path in fragment_payloads:
+        return fragment_payloads[path]
+    if workspace is None:
+        return None
+    file_path = workspace / path
+    if not file_path.is_file():
+        return None
+    try:
+        return json.loads(file_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def has_hardening_release_fragment(
+    changed_paths: list[str],
+    *,
+    workspace: Path | None = None,
+    fragment_payloads: dict[str, object] | None = None,
+) -> bool:
+    for raw in changed_paths:
+        path = (raw or "").strip()
+        if not UNRELEASED_FRAGMENT_PATH_RE.match(path):
+            continue
+        payload = _load_fragment_payload(
+            path,
+            workspace=workspace,
+            fragment_payloads=fragment_payloads,
+        )
+        if _fragment_change_type(payload) == "hardening":
+            return True
+    return False
+
+
+def check_feature_release_fragment(
+    labels: list[str],
+    changed_paths: list[str],
+    *,
+    workspace: Path | None = None,
+    fragment_payloads: dict[str, object] | None = None,
+) -> GateFailure | None:
     matches = pr_type_matches(normalize_label_list(labels))
     if len(matches) != 1 or matches[0] not in FRAGMENT_REQUIRED_PR_TYPES:
         return None
-    if has_feature_release_fragment(changed_paths):
+    pr_type = matches[0]
+    if pr_type == "Feature":
+        if has_feature_release_fragment(changed_paths):
+            return None
+        return GateFailure(
+            "release_fragment",
+            "Add a release fragment JSON under `.agentic/releases/unreleased/<slug>.json` "
+            "or `.agentic/releases/epic-<NNN>-<slug>/<file>.json` "
+            "(see `.agentic/releases/unreleased/README.md`).",
+        )
+    if has_hardening_release_fragment(
+        changed_paths,
+        workspace=workspace,
+        fragment_payloads=fragment_payloads,
+    ):
         return None
-    return GateFailure(
-        "release_fragment",
-        "Add a release fragment JSON under `.agentic/releases/unreleased/<slug>.json` "
-        "or `.agentic/releases/epic-<NNN>-<slug>/<file>.json` "
-        "(see `.agentic/releases/unreleased/README.md`).",
-    )
+    return GateFailure("release_fragment", HARDENING_RELEASE_FRAGMENT_FAILURE_LINES)
 
 
 def check_strict_closing_keyword(
@@ -307,13 +375,18 @@ def run_preflight_gate_checks(
     release_track_branches: dict[str, bool] | None,
     issue_labels: list[str] | None = None,
     release_window_open: bool = False,
+    workspace: Path | None = None,
 ) -> list[GateFailure]:
     failures: list[GateFailure] = []
     for check in (
         check_pr_type_labels(labels),
         check_feature_area_label(labels),
         check_strict_closing_keyword(body, labels, owner=owner, repo=repo),
-        check_feature_release_fragment(labels, changed_paths),
+        check_feature_release_fragment(
+            labels,
+            changed_paths,
+            workspace=workspace,
+        ),
     ):
         if check:
             failures.append(check)

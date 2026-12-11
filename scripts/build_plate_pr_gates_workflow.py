@@ -11,7 +11,6 @@ ROOT = Path(__file__).resolve().parents[1]
 import sys
 
 sys.path.insert(0, str(ROOT / "src"))
-from plate_core.pr_gates_contract import inject_release_fragment_gate_script  # noqa: E402
 from plate_core.workflow_runs_on import LINUX_RUNS_ON_VAR_EXPRESSION  # noqa: E402
 
 
@@ -148,15 +147,7 @@ jobs:
         with:
 @@FEATURE_LABELS_SCRIPT@@
 
-      - name: Gate — Feature release fragment
-        if: |
-          (github.event_name == 'pull_request' ||
-           github.event_name == 'pull_request_review' ||
-           github.event_name == 'pull_request_review_comment') &&
-          steps.feature_labels.outputs.is_feature == 'true'
-        uses: actions/github-script@v8
-        with:
-@@FEATURE_FRAGMENT_SCRIPT@@
+@@FEATURE_FRAGMENT_RUN@@
 
       - name: Gate — Feature release fragment (skip notice)
         if: |
@@ -385,6 +376,64 @@ REVIEWER_MODEL_PLATE = """
           printf '%s' "${body}" | python3 -m plate_core.pr_reviewer_model_gate --stdin
 """
 
+FEATURE_FRAGMENT_PLATE = """
+      - name: Gate — Feature release fragment
+        if: |
+          (github.event_name == 'pull_request' ||
+           github.event_name == 'pull_request_review' ||
+           github.event_name == 'pull_request_review_comment') &&
+          steps.feature_labels.outputs.is_feature == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          # pr-gates failure marker: release fragment JSON
+          set -euo pipefail
+          export PYTHONPATH="${GITHUB_WORKSPACE}/src"
+          pr_number="${{ github.event.pull_request.number }}"
+          labels="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}" --jq '[.labels[].name] | join(",")')"
+          python3 -m plate_core.pr_release_fragment_gate \\
+            --labels "${labels}" \\
+            --pr-number "${pr_number}" \\
+            --workspace "${GITHUB_WORKSPACE}"
+"""
+
+FEATURE_FRAGMENT_TEMPLATE = """
+      - name: Gate — Feature release fragment
+        if: |
+          (github.event_name == 'pull_request' ||
+           github.event_name == 'pull_request_review' ||
+           github.event_name == 'pull_request_review_comment') &&
+          steps.feature_labels.outputs.is_feature == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PLATE_GATES_RUNTIME_UNAVAILABLE: ${{ vars.PLATE_GATES_RUNTIME_UNAVAILABLE }}
+        run: |
+          # pr-gates failure marker: release fragment JSON
+          set -euo pipefail
+          pr_number="${{ github.event.pull_request.number }}"
+          labels="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}" --jq '[.labels[].name] | join(",")')"
+          run_release_fragment_gate() {
+            python3 -m plate_core.pr_release_fragment_gate \\
+              --labels "${labels}" \\
+              --pr-number "${pr_number}" \\
+              --workspace "${GITHUB_WORKSPACE}"
+          }
+          if [ -d "${GITHUB_WORKSPACE}/src/plate_core" ]; then
+            export PYTHONPATH="${GITHUB_WORKSPACE}/src"
+            run_release_fragment_gate
+          elif python3 -c "import plate_core.pr_release_fragment_gate" 2>/dev/null; then
+            run_release_fragment_gate
+          else
+            python3 -m pip install --quiet --disable-pip-version-check "plate-core==@@PLATE_CORE_VERSION@@" || true
+            if python3 -c "import plate_core.pr_release_fragment_gate" 2>/dev/null; then
+              run_release_fragment_gate
+            @@FRAGMENT_RUNTIME_ELSE@@
+            fi
+          fi
+"""
+
 REVIEWER_MODEL_TEMPLATE = """
       - name: Gate — reviewer model
         if: |
@@ -506,6 +555,10 @@ def _fill_enforcing_runtime_else_blocks(text: str) -> str:
             "@@REVIEWER_MODEL_RUNTIME_ELSE@@",
             _enforcing_gate_runtime_else(gh_title="Reviewer model"),
         )
+        .replace(
+            "@@FRAGMENT_RUNTIME_ELSE@@",
+            _enforcing_gate_runtime_else(gh_title="Release fragment"),
+        )
     )
 
 
@@ -520,14 +573,13 @@ def build(variant: str) -> str:
     feature_labels_script = _yaml_script(
         _extract_script_block(gates_src, "Gate — Feature release fragment (labels)")
     )
-    feature_fragment_script = _yaml_script(
-        inject_release_fragment_gate_script(
-            _extract_script_block(
-                gates_src,
-                "Gate — Feature release fragment\n        if: |\n          (github.event_name == 'pull_request' ||\n           github.event_name == 'pull_request_review' ||\n           github.event_name == 'pull_request_review_comment') &&\n          steps.feature_labels.outputs.is_feature == 'true'",
-            )
-        )
+    feature_fragment_run = (
+        FEATURE_FRAGMENT_PLATE if variant == "plate" else FEATURE_FRAGMENT_TEMPLATE
     )
+    if variant != "plate":
+        feature_fragment_run = _fill_enforcing_runtime_else_blocks(
+            feature_fragment_run
+        ).replace("@@PLATE_CORE_VERSION@@", _plate_core_pip_version())
     release_detect_script = _yaml_script(
         _extract_script_block(gates_src, "Gate — validate release PR (detect)")
     )
@@ -551,7 +603,7 @@ def build(variant: str) -> str:
     body = body.replace("@@MAIN_SOURCE_RUN@@", main_source_run.lstrip("\n").rstrip())
     body = body.replace("@@REVIEWER_MODEL_RUN@@", reviewer_run.lstrip("\n").rstrip())
     body = body.replace("@@FEATURE_LABELS_SCRIPT@@", feature_labels_script)
-    body = body.replace("@@FEATURE_FRAGMENT_SCRIPT@@", feature_fragment_script)
+    body = body.replace("@@FEATURE_FRAGMENT_RUN@@", feature_fragment_run.lstrip("\n").rstrip())
     body = body.replace("@@RELEASE_DETECT_SCRIPT@@", release_detect_script)
     body = body.replace("@@FEEDBACK_SCRIPT@@", feedback_script)
     body = body.replace(
