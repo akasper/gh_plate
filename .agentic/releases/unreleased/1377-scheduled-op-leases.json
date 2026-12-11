@@ -1,0 +1,9 @@
+{
+  "slug": "1377-scheduled-op-leases",
+  "change_type": "hardening",
+  "surface": "src/plate_core/scheduled_ops.py, tests/test_scheduled_ops.py",
+  "summary": "Scheduled-op runs use an explicit state machine with per-op leases, single live run per op, superseded blocked attempts, lease reaping on read, and validated completions via locked_json.",
+  "migration_impact": "Legacy runs.json rows with status planned load as blocked without crashing. Operators should complete or cancel stuck running runs; expired leases become failed automatically on read.",
+  "agent_notes": "complete_op_run accepts only done, failed, and cancelled. Feed and what_next active-run readers exclude superseded runs and lease-expired failures after reaping.",
+  "links": ["#1377", "#1383"]
+}

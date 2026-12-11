@@ -201,6 +201,44 @@ class TestERDurableTUI(unittest.TestCase):
 
 
 
+class TestERPlanningStateMachine1392(unittest.TestCase):
+    def test_er_decide_uses_shared_machine(self):
+        from plate_core.planning import (
+            list_actionable_plans,
+            record_pending_plan_materialization,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdir = root / "er_sessions"
+            pdir = root / "pending"
+            start = start_er_session("epic", base_dir=sdir, persist=True, use_live_budget=False)
+            session = start["session"]
+            while not session.get("complete"):
+                out = apply_er_answer(session, "answer", base_dir=sdir, persist=True)
+                session = out["session"]
+            built = build_er_plan_from_session(
+                session, planning_root=root, persist_pending=True, use_live_budget=False
+            )
+            pid = built["plan"]["id"]
+            rev = decide_er_plan(pid, "revise", base_dir=pdir)
+            self.assertTrue(rev["ok"])
+            self.assertEqual(rev["status"], "revise_requested")
+            self.assertFalse(decide_er_plan(pid, "approve", base_dir=pdir).get("ok"))
+            ok = decide_er_plan(pid, "approve", base_dir=pdir)
+            self.assertFalse(ok.get("ok"))
+            from plate_core.epic_release_planning import resubmit_er_plan
+
+            resubmit_er_plan(pid, note="fixed", base_dir=pdir)
+            appr = decide_er_plan(pid, "approve", base_dir=pdir, archive=True)
+            self.assertTrue(appr["ok"])
+            self.assertEqual(appr["status"], "approved")
+            self.assertEqual(list_actionable_plans(base_dir=pdir), [])
+            mat = record_pending_plan_materialization(pid, base_dir=pdir)
+            self.assertTrue(mat["ok"])
+            self.assertEqual(mat["status"], "materialized")
+
+
 class TestERBudget634(unittest.TestCase):
     def test_budget_gate(self):
         est = estimate_er_planning_cost(kind="epic", phase="start")
