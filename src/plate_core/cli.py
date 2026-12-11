@@ -3452,10 +3452,17 @@ def cmd_feature_loop(args: argparse.Namespace) -> int:
         return 0
 
     if getattr(args, "list", False):
-        rows = list_feature_loops(
+        listed = list_feature_loops(
             status=str(getattr(args, "status", None) or "active"),
             limit=int(getattr(args, "limit", 50) or 50),
         )
+        if isinstance(listed, dict):
+            if args.json:
+                print(json.dumps(listed))
+                return 1
+            print(listed.get("error") or "store corrupt", file=sys.stderr)
+            return 1
+        rows = listed
         if args.json:
             print(json.dumps({"runs": rows}))
             return 0
@@ -3468,6 +3475,12 @@ def cmd_feature_loop(args: argparse.Namespace) -> int:
 
     if getattr(args, "get", None):
         r = get_feature_loop(str(args.get))
+        if isinstance(r, dict) and r.get("store_corrupt"):
+            if args.json:
+                print(json.dumps({"store_corrupt": True, "error": r.get("error"), "run": None}))
+                return 1
+            print(r.get("error") or "store corrupt", file=sys.stderr)
+            return 1
         if args.json:
             print(json.dumps({"run": r}))
             return 0 if r else 1
@@ -3572,7 +3585,17 @@ def cmd_feature_loop(args: argparse.Namespace) -> int:
 def cmd_bug_loop(args: argparse.Namespace) -> int:
     """Autonomous bug resolution loop orchestration (#638)."""
     if getattr(args, "list", False):
-        rows = list_bug_loops(status=str(getattr(args, "status", None) or "active"), limit=int(getattr(args, "limit", 50) or 50))
+        listed = list_bug_loops(
+            status=str(getattr(args, "status", None) or "active"),
+            limit=int(getattr(args, "limit", 50) or 50),
+        )
+        if isinstance(listed, dict):
+            if args.json:
+                print(json.dumps(listed))
+                return 1
+            print(listed.get("error") or "store corrupt", file=sys.stderr)
+            return 1
+        rows = listed
         if args.json:
             print(json.dumps({"runs": rows}))
             return 0
@@ -3582,6 +3605,12 @@ def cmd_bug_loop(args: argparse.Namespace) -> int:
 
     if getattr(args, "get", None):
         r = get_bug_loop(str(args.get))
+        if isinstance(r, dict) and r.get("store_corrupt"):
+            if args.json:
+                print(json.dumps({"store_corrupt": True, "error": r.get("error"), "run": None}))
+                return 1
+            print(r.get("error") or "store corrupt", file=sys.stderr)
+            return 1
         if args.json:
             print(json.dumps({"run": r}))
             return 0 if r else 1

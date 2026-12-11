@@ -200,6 +200,7 @@ def locked_json(
     path: Path | str,
     *,
     missing_factory: Callable[[], dict[str, Any]] | None = None,
+    persist: list[bool] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Load (or create) a JSON object under an exclusive lock, then atomically persist."""
     target = Path(path)
@@ -224,6 +225,10 @@ def locked_json(
                 raise TypeError("missing_factory must return a dict")
 
         yield data
+
+        should_persist = persist[0] if persist is not None else True
+        if not should_persist:
+            return
 
         if save_refused(target):
             raise CorruptStateError(f"refusing save for corrupt store {target}")

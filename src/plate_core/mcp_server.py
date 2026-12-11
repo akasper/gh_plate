@@ -1316,14 +1316,18 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
                 repo=args.get("repo"),
             )
         elif name == "plate_bug_loop_list":
-            payload = {
-                "runs": list_bug_loops(
-                    status=str(args.get("status") or "active"),
-                    limit=int(args.get("limit") or 50),
-                )
-            }
+            listed = list_bug_loops(
+                status=str(args.get("status") or "active"),
+                limit=int(args.get("limit") or 50),
+            )
+            payload = listed if isinstance(listed, dict) else {"runs": listed}
         elif name == "plate_bug_loop_get":
-            payload = {"run": get_bug_loop(str(args.get("run_id") or args.get("id") or ""))}
+            run = get_bug_loop(str(args.get("run_id") or args.get("id") or ""))
+            payload = (
+                {"store_corrupt": True, "error": run.get("error"), "run": None}
+                if isinstance(run, dict) and run.get("store_corrupt")
+                else {"run": run}
+            )
         elif name == "plate_bug_loop_cancel":
             payload = cancel_bug_loop(
                 str(args.get("run_id") or args.get("id") or ""),
@@ -1394,14 +1398,18 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
                 repo=args.get("repo"),
             )
         elif name == "plate_feature_loop_list":
-            payload = {
-                "runs": list_feature_loops(
-                    status=str(args.get("status") or "active"),
-                    limit=int(args.get("limit") or 50),
-                )
-            }
+            listed = list_feature_loops(
+                status=str(args.get("status") or "active"),
+                limit=int(args.get("limit") or 50),
+            )
+            payload = listed if isinstance(listed, dict) else {"runs": listed}
         elif name == "plate_feature_loop_get":
-            payload = {"run": get_feature_loop(str(args.get("run_id") or args.get("id") or ""))}
+            run = get_feature_loop(str(args.get("run_id") or args.get("id") or ""))
+            payload = (
+                {"store_corrupt": True, "error": run.get("error"), "run": None}
+                if isinstance(run, dict) and run.get("store_corrupt")
+                else {"run": run}
+            )
         elif name == "plate_feature_loop_cancel":
             payload = cancel_feature_loop(
                 str(args.get("run_id") or args.get("id") or ""),

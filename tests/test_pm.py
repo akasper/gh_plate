@@ -736,9 +736,11 @@ class TestPMCycle(unittest.TestCase):
             self.assertGreaterEqual(len(rep.get("loop_dispatches") or []), 1)
             self.assertEqual(asg.get("loop_kind"), "feature")
             self.assertTrue(asg.get("loop_run_id"))
-            from plate_core.feature_loop import list_feature_loops
+            from plate_core.feature_loop import _runs_from_list_result, list_feature_loops
 
-            loops = list_feature_loops(status="active", base_dir=feat_dir)
+            loops = _runs_from_list_result(
+                list_feature_loops(status="active", base_dir=feat_dir)
+            )
             self.assertTrue(any(r.get("id") == asg["loop_run_id"] for r in loops))
 
     def test_dispatch_loop_from_assignment_bugfix(self):

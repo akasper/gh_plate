@@ -239,18 +239,27 @@ def checkpoint_belongs_to_run(
     checkpoint_id: str,
     *,
     base_dir: Path | None,
+    action_kind: str | None = None,
 ) -> bool:
-    """Verify durable #648 checkpoint scope matches this run."""
+    """Verify durable #648 checkpoint scope matches this run (fail closed)."""
     try:
         from .checkpoint import get_checkpoint
     except Exception:
-        return True
+        return False
     rec = get_checkpoint(str(checkpoint_id), base_dir=base_dir)
     if not rec:
         return False
+    cp_kind = (rec.get("action_kind") or "").strip().lower().replace("-", "_")
+    if not cp_kind:
+        return False
     scope = rec.get("scope") if isinstance(rec.get("scope"), dict) else {}
     scoped_run = scope.get("run_id")
-    if scoped_run and str(scoped_run) != str(run.get("id") or ""):
+    if not scoped_run:
+        return False
+    if str(scoped_run) != str(run.get("id") or ""):
+        return False
+    want = (action_kind or "").strip().lower().replace("-", "_")
+    if want and cp_kind != want:
         return False
     return True
 
@@ -261,6 +270,7 @@ def apply_rewind_checkpoint_invalidation(
     from_stage: str,
     to_stage: str,
     stages: tuple[StageDef, ...],
+    checkpoint_base_dir: Path | None = None,
 ) -> str | None:
     """Drop stale #648 approval when rewinding to human_checkpoint or earlier."""
     names = stage_names(stages)
@@ -278,6 +288,16 @@ def apply_rewind_checkpoint_invalidation(
     cleared = run.pop("checkpoint_id", None)
     if cleared:
         supersede_run_checkpoint(run, str(cleared))
+        try:
+            from .checkpoint import supersede_checkpoint
+
+            supersede_checkpoint(
+                str(cleared),
+                base_dir=checkpoint_base_dir,
+                reason="stage_rewind",
+            )
+        except Exception:
+            pass
     else:
         run.pop("last_gate_checks", None)
     return str(cleared) if cleared else "gate_checks"

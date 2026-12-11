@@ -19,7 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
 
-from .state_store import CorruptStateError, IllegalTransition, locked_json
+from .state_store import CorruptStateError, IllegalTransition, clear_save_refusal, locked_json
 from .work_loop_engine import (
     FEATURE_STAGES,
     InvalidRunStatus,
@@ -53,6 +53,7 @@ from .work_loop_engine import (
 
 FEATURE_LOOP_DIR = Path(".agentic/feature_loops")
 RUNS_FILE = "runs.json"
+STORE_ERROR_KEY = "store_error"
 MARKER_BEGIN = "<!-- PLATE-FEATURE-LOOP:BEGIN -->"
 MARKER_END = "<!-- PLATE-FEATURE-LOOP:END -->"
 
@@ -156,19 +157,30 @@ def _load(base: Path | None = None) -> dict[str, Any]:
     if not path.exists():
         return {"version": 1, "runs": []}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return {"version": 1, "runs": []}
-        data.setdefault("version", 1)
-        data.setdefault("runs", [])
-        if not isinstance(data["runs"], list):
-            data["runs"] = []
-        for row in data["runs"]:
-            if isinstance(row, dict):
-                repair_legacy_run(row, FEATURE_STAGES)
-        return data
-    except (OSError, json.JSONDecodeError):
-        return {"version": 1, "runs": []}
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {"version": 1, "runs": [], STORE_ERROR_KEY: f"cannot read state at {path}: {exc}"}
+    if not text.strip():
+        return {"version": 1, "runs": [], STORE_ERROR_KEY: f"empty or torn JSON at {path}"}
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return {
+            "version": 1,
+            "runs": [],
+            STORE_ERROR_KEY: f"corrupt JSON at {path}: {exc}",
+        }
+    if not isinstance(data, dict):
+        return {"version": 1, "runs": [], STORE_ERROR_KEY: f"expected JSON object at {path}"}
+    clear_save_refusal(path)
+    data.setdefault("version", 1)
+    data.setdefault("runs", [])
+    if not isinstance(data["runs"], list):
+        data["runs"] = []
+    for row in data["runs"]:
+        if isinstance(row, dict):
+            repair_legacy_run(row, FEATURE_STAGES)
+    return data
 
 
 _T = TypeVar("_T")
@@ -180,23 +192,30 @@ def _repair_store_rows(data: dict[str, Any]) -> None:
             repair_legacy_run(row, FEATURE_STAGES)
 
 
+def _store_fingerprint(data: dict[str, Any]) -> str:
+    return json.dumps(data, sort_keys=True, default=str)
+
+
 def _mutate_store(
     base: Path | None,
     fn: Callable[[dict[str, Any]], _T],
 ) -> _T:
     path = _store_path(base)
+    persist = [False]
 
     def _missing() -> dict[str, Any]:
         return {"version": 1, "runs": []}
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with locked_json(path, missing_factory=_missing) as data:
+    with locked_json(path, missing_factory=_missing, persist=persist) as data:
         data.setdefault("version", 1)
         data.setdefault("runs", [])
         if not isinstance(data["runs"], list):
             data["runs"] = []
         _repair_store_rows(data)
-        return fn(data)
+        before = _store_fingerprint(data)
+        result = fn(data)
+        persist[0] = _store_fingerprint(data) != before
+        return result
 
 
 def _save(data: dict[str, Any], base: Path | None = None) -> Path:
@@ -529,7 +548,7 @@ def start_feature_loop(
 
         _mutate_store(base_dir, _append)
     except CorruptStateError as exc:
-        return {"ok": False, "error": str(exc), "blocked": True}
+        return {"ok": False, "error": str(exc), "store_corrupt": True}
     out: dict[str, Any] = {
         "ok": not blocked,
         "run": run.to_dict(),
@@ -584,7 +603,10 @@ def start_feature_loop(
 
 
 def get_feature_loop(run_id: str, *, base_dir: Path | None = None) -> dict[str, Any] | None:
-    for r in _load(base_dir).get("runs") or []:
+    data = _load(base_dir)
+    if data.get(STORE_ERROR_KEY):
+        return {"store_corrupt": True, "error": str(data.get(STORE_ERROR_KEY))}
+    for r in data.get("runs") or []:
         if r.get("id") == run_id:
             return r
         if run_id.isdigit() and r.get("feature_number") == int(run_id) and r.get("status") == "active":
@@ -597,13 +619,22 @@ def list_feature_loops(
     status: str = "active",
     limit: int = 50,
     base_dir: Path | None = None,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | dict[str, Any]:
+    data = _load(base_dir)
+    store_error = data.get(STORE_ERROR_KEY)
     out = []
-    for r in _load(base_dir).get("runs") or []:
+    for r in data.get("runs") or []:
         if status and status != "all" and r.get("status") != status:
             continue
         out.append(r)
-    return out[: max(1, int(limit or 50))]
+    rows = out[: max(1, int(limit or 50))]
+    if store_error:
+        return {
+            "runs": rows,
+            "store_corrupt": True,
+            "error": str(store_error),
+        }
+    return rows
 
 
 def update_feature_loop(
@@ -629,6 +660,7 @@ def update_feature_loop(
                 branch=branch,
                 note=note,
                 cost_estimate_tokens=cost_estimate_tokens,
+                base_dir=base_dir,
             )
 
         return _mutate_store(base_dir, _apply)
@@ -646,6 +678,7 @@ def _update_feature_loop_in_store(
     branch: str | None = None,
     note: str | None = None,
     cost_estimate_tokens: int | None = None,
+    base_dir: Path | None = None,
 ) -> dict[str, Any]:
     found = find_run_in_store(data, run_id)
     if not found:
@@ -673,7 +706,11 @@ def _update_feature_loop_in_store(
             return {"ok": False, "error": str(exc), "run": found}
         if stage != cur:
             cleared = apply_rewind_checkpoint_invalidation(
-                found, from_stage=cur, to_stage=stage, stages=FEATURE_STAGES
+                found,
+                from_stage=cur,
+                to_stage=stage,
+                stages=FEATURE_STAGES,
+                checkpoint_base_dir=_checkpoint_base(base_dir),
             )
             found["stage"] = stage
             found.setdefault("history", []).append(
@@ -801,7 +838,10 @@ def _human_checkpoint_blocks_advance(
             "packet": stage_packet(found),
         }
     if not run_checkpoint_is_active(found, str(cid)) or not checkpoint_belongs_to_run(
-        found, str(cid), base_dir=cp_base
+        found,
+        str(cid),
+        base_dir=cp_base,
+        action_kind="feature_loop_merge",
     ):
         supersede_run_checkpoint(found, str(cid))
         return {
@@ -828,7 +868,10 @@ def _human_checkpoint_blocks_advance(
     )
     if gate.get("approved"):
         if not run_checkpoint_is_active(found, str(cid)) or not checkpoint_belongs_to_run(
-            found, str(cid), base_dir=cp_base
+            found,
+            str(cid),
+            base_dir=cp_base,
+            action_kind="feature_loop_merge",
         ):
             return {
                 "ok": True,
@@ -1115,20 +1158,30 @@ def unblock_feature_loop(
         return out
     force_unblock = bool(out.pop("_force", False))
     found = out["run"]
-    if use_live_budget:
-        try:
-            from .autonomy import apply_live_budget_charge
+    out["forced"] = force_unblock
+    tok = int(found.get("cost_estimate_tokens") or 0)
+    try:
+        from .autonomy import apply_live_budget_charge, record_budget_spend
 
+        if use_live_budget:
             apply_live_budget_charge(
                 out,
-                tokens=int(found.get("cost_estimate_tokens") or 0),
+                tokens=tok,
                 use_live_budget=True,
                 action_kind="feature_loop_unblock",
                 reason=f"unblock_feature_loop:{found.get('id')}",
                 base_dir=budget_base_dir,
             )
-        except Exception:
-            pass
+        elif budget_base_dir is not None and tok > 0:
+            charge = record_budget_spend(
+                tok,
+                base_dir=budget_base_dir,
+                reason=f"unblock_feature_loop:{found.get('id')}",
+                action_kind="feature_loop_unblock",
+            )
+            out["budget_charge"] = charge
+    except Exception:
+        pass
     if record_ledger:
         try:
             from .ledger import record_decision
@@ -1156,13 +1209,21 @@ def unblock_feature_loop(
     return out
 
 
+def _runs_from_list_result(listed: list[dict[str, Any]] | dict[str, Any]) -> list[dict[str, Any]]:
+    if isinstance(listed, dict):
+        return list(listed.get("runs") or [])
+    return listed
+
+
 def feature_loop_feed_items(
     *,
     limit: int = 10,
     base_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     items = []
-    for r in list_feature_loops(status="active", limit=limit, base_dir=base_dir):
+    for r in _runs_from_list_result(
+        list_feature_loops(status="active", limit=limit, base_dir=base_dir)
+    ):
         pkt = stage_packet(r)
         items.append(
             {

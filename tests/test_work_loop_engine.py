@@ -18,6 +18,7 @@ from plate_core.bug_loop import (
     advance_bug_loop,
     cancel_bug_loop,
     get_bug_loop,
+    list_bug_loops,
     start_bug_loop,
     unblock_bug_loop,
     update_bug_loop,
@@ -397,46 +398,51 @@ class TestUpdateGuards(unittest.TestCase):
         self.assertIn(old_cid, at_hc["run"].get("cleared_checkpoints") or [])
 
     def test_reattached_stale_checkpoint_cannot_advance_feature_mcp(self):
-        r = start_feature_loop(
-            feature_number=33,
-            feature_title="stale mcp",
-            risk="high",
-            labels=["Feature", "need:human-review"],
-            pr_number=7,
-            needs_media_approval=False,
-            use_live_budget=False,
-            base_dir=self.base,
-            record_ledger=False,
-        )
-        rid = r["run"]["id"]
-        out = advance_feature_loop(rid, base_dir=self.base)
-        cid = out.get("checkpoint_id") or out["run"]["checkpoint_id"]
-        decide_checkpoint(cid, "approve", decided_by="test", base_dir=self.base / "checkpoints")
-        advance_feature_loop(rid, base_dir=self.base)
-        old_cid = cid
-        update_feature_loop(rid, stage="implement", base_dir=self.base)
-        with patch("plate_core.mcp_server._write") as mock_write:
-            _handle_tools_call(
-                9010,
-                {
-                    "name": "plate_feature_loop_update",
-                    "arguments": {
-                        "run_id": rid,
-                        "checkpoint_id": old_cid,
-                        "stage": "implement",
-                    },
-                },
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_dir = root / ".agentic" / "feature_loops"
+            loop_dir.mkdir(parents=True)
+            old = os.getcwd()
+            self.addCleanup(os.chdir, old)
+            os.chdir(root)
+            r = start_feature_loop(
+                feature_number=33,
+                feature_title="stale mcp",
+                risk="high",
+                labels=["Feature", "need:human-review"],
+                pr_number=7,
+                needs_media_approval=False,
+                use_live_budget=False,
+                base_dir=loop_dir,
+                record_ledger=False,
             )
-            _ = mock_write
-        data = feature_loop_mod._load(self.base)
-        data["runs"][0]["checkpoint_id"] = old_cid
-        feature_loop_mod._save(data, self.base)
-        for _ in range(14):
-            adv = advance_feature_loop(rid, skip_media=True, base_dir=self.base)
-            if adv.get("to_stage") == "human_checkpoint":
-                break
-        blocked = advance_feature_loop(rid, base_dir=self.base)
-        self.assertFalse(blocked.get("advanced"))
+            rid = r["run"]["id"]
+            cp_dir = loop_dir / "checkpoints"
+            out = advance_feature_loop(rid, base_dir=loop_dir)
+            cid = out.get("checkpoint_id") or out["run"]["checkpoint_id"]
+            decide_checkpoint(cid, "approve", decided_by="test", base_dir=cp_dir)
+            advance_feature_loop(rid, base_dir=loop_dir)
+            old_cid = cid
+            update_feature_loop(rid, stage="implement", base_dir=loop_dir)
+            data = feature_loop_mod._load(loop_dir)
+            data["runs"][0]["checkpoint_id"] = old_cid
+            feature_loop_mod._save(data, loop_dir)
+            for _ in range(14):
+                adv = advance_feature_loop(rid, skip_media=True, base_dir=loop_dir)
+                if adv.get("to_stage") == "human_checkpoint":
+                    break
+            with patch("plate_core.mcp_server._write") as mock_write:
+                _handle_tools_call(
+                    9010,
+                    {
+                        "name": "plate_feature_loop_advance",
+                        "arguments": {"run_id": rid},
+                    },
+                )
+                payload = json.loads(
+                    mock_write.call_args[0][0]["result"]["content"][0]["text"]
+                )
+            self.assertFalse(payload.get("advanced"))
 
 
 class TestLegacyRepair(unittest.TestCase):
@@ -499,7 +505,8 @@ class TestLegacyRepair(unittest.TestCase):
             before = path.read_text(encoding="utf-8")
             from plate_core.bug_loop import list_bug_loops
 
-            rows = list_bug_loops(status="all", base_dir=loop_dir)
+            listed = list_bug_loops(status="all", base_dir=loop_dir)
+            rows = listed if isinstance(listed, list) else listed["runs"]
             self.assertEqual(rows[0]["stage"], "plan")
             after = path.read_text(encoding="utf-8")
             self.assertEqual(before, after)
@@ -650,6 +657,7 @@ class TestBlockedUnblock(unittest.TestCase):
         hist = out["run"].get("history") or []
         unblocked = [h for h in hist if h.get("event") == "unblocked"][-1]
         self.assertTrue(unblocked.get("forced"))
+        self.assertTrue(out.get("forced"))
 
     def test_unblock_bug_loop(self):
         r = start_bug_loop(
@@ -864,7 +872,27 @@ class TestStoreLocking(unittest.TestCase):
             record_ledger=False,
         )
         self.assertFalse(out["ok"])
+        self.assertTrue(out.get("store_corrupt"))
+        self.assertNotIn("blocked", out)
         self.assertIn("corrupt", out["error"].lower())
+
+    def test_missing_run_leaves_no_store_file(self):
+        loop_dir = self.base / "noloop"
+        self.assertFalse((loop_dir / "runs.json").exists())
+        self.assertFalse(update_bug_loop("nope", note="x", base_dir=loop_dir)["ok"])
+        self.assertFalse(cancel_bug_loop("nope", base_dir=loop_dir)["ok"])
+        self.assertFalse(advance_bug_loop("nope", base_dir=loop_dir)["ok"])
+        self.assertFalse((loop_dir / "runs.json").exists())
+
+    def test_list_get_report_corrupt_store(self):
+        loop_dir = self.base / "corrupt"
+        loop_dir.mkdir(parents=True)
+        (loop_dir / "runs.json").write_text("{bad", encoding="utf-8")
+        listed = list_bug_loops(status="all", base_dir=loop_dir)
+        self.assertIsInstance(listed, dict)
+        self.assertTrue(listed.get("store_corrupt"))
+        got = get_bug_loop("any", base_dir=loop_dir)
+        self.assertTrue(got.get("store_corrupt"))
 
 
 class TestSharedEngine(unittest.TestCase):
