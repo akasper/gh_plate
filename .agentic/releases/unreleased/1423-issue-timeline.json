@@ -1,0 +1,10 @@
+{
+  "slug": "1423-issue-timeline",
+  "change_type": "feature",
+  "surface": "src/plate_core/issue_timeline.py, src/plate_core/cli.py, src/plate_core/mcp_server.py, src/plate_core/mcp/tool_profiles.py, tests/test_issue_timeline.py",
+  "summary": "Issue lifecycle timeline: build_issue_timeline from the local JSONL outbox with ET timestamps, marker_version ordering (full marker writes in #1424), compact render under 2 KB, gh plate issue timeline N (--json), and MCP plate_issue_timeline.",
+  "migration_impact": "None; reads optional local .agentic/events/ logs when present.",
+  "agent_notes": "Compact output is UTF-8 byte capped at 2048; MCP returns timeline plus compact text. Depends on #1422 event log.",
+  "breaking": false,
+  "links": ["#1423", "#1383"]
+}

@@ -20,6 +20,7 @@ from .baseline_catalog import (
 from .bootstrap import run_bootstrap
 from .context_map import get_context_route, list_context_routes
 from .epics import get_epic_status
+from .issue_timeline import build_issue_timeline, render_compact
 from .features import get_features
 from .health import get_health
 from .mcp.tools import InitPlaywrightTool, RecordE2eGifTool, ValidateE2eTestsTool
@@ -334,6 +335,15 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
         elif name == "plate_epic_status":
             report = get_epic_status(args.get("repo"))
             payload = report.to_dict()
+        elif name == "plate_issue_timeline":
+            from .health import resolve_repo
+
+            target = resolve_repo(args.get("repo"))
+            issue_raw = args.get("issue")
+            if issue_raw is None:
+                raise ValueError("issue is required")
+            timeline = build_issue_timeline(target, int(issue_raw))
+            payload = {**timeline, "compact": render_compact(timeline)}
         elif name == "init_playwright":
             payload = InitPlaywrightTool.execute(
                 args.get("repo_path", "."),
@@ -2254,6 +2264,27 @@ def run() -> None:
                                             "description": "owner/name. Optional if running inside repo clone.",
                                         }
                                     },
+                                },
+                            },
+                            {
+                                "name": "plate_issue_timeline",
+                                "description": (
+                                    "Return structured lifecycle timeline and compact text "
+                                    "for one issue from the local JSONL event log (#1423)."
+                                ),
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "repo": {
+                                            "type": "string",
+                                            "description": "owner/name. Optional if running inside repo clone.",
+                                        },
+                                        "issue": {
+                                            "type": "integer",
+                                            "description": "GitHub issue number.",
+                                        },
+                                    },
+                                    "required": ["issue"],
                                 },
                             },
                             {

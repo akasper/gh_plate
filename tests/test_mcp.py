@@ -334,6 +334,7 @@ class McpTests(unittest.TestCase):
         tools = mock_write.call_args[0][0]["result"]["tools"]
         names = {tool["name"] for tool in tools}
         self.assertIn("plate_features", names)
+        self.assertIn("plate_issue_timeline", names)
         self.assertIn("plate_bootstrap", names)
         self.assertIn("plate_config_get", names)
         self.assertIn("plate_hooks_install", names)
