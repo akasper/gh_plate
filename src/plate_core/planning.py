@@ -18,6 +18,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .state_store import (
+    IllegalTransition,
+    Machine,
+    assert_terminal_states_have_no_outgoing,
+    atomic_write_json,
+    load_strict,
+    locked_json,
+)
+
 MARKER_BEGIN = "<!-- PLATE-PLAN:BEGIN -->"
 MARKER_END = "<!-- PLATE-PLAN:END -->"
 
@@ -25,6 +34,37 @@ MARKER_END = "<!-- PLATE-PLAN:END -->"
 PLANNING_DIR = Path(".agentic/planning")
 SESSIONS_DIR = PLANNING_DIR / "sessions"
 PENDING_DIR = PLANNING_DIR / "pending"
+
+# Pending-plan approval state machine (#1392)
+STATUS_ALIASES: dict[str, str] = {
+    "": "pending_approval",
+    "pending": "pending_approval",
+    "revised": "revise_requested",
+}
+
+PLAN_MACHINE = Machine(
+    name="pending_plan",
+    states=(
+        "pending_approval",
+        "revise_requested",
+        "approved",
+        "rejected",
+        "materialized",
+    ),
+    initial="pending_approval",
+    terminal=("rejected", "materialized"),
+    table=(
+        ("pending_approval", "approve", "approved"),
+        ("pending_approval", "revise", "revise_requested"),
+        ("pending_approval", "reject", "rejected"),
+        ("revise_requested", "resubmit", "pending_approval"),
+        ("revise_requested", "reject", "rejected"),
+        ("approved", "materialize", "materialized"),
+    ),
+)
+assert_terminal_states_have_no_outgoing(PLAN_MACHINE)
+
+ACTIONABLE_PLAN_STATUSES = frozenset({"pending_approval", "revise_requested"})
 
 # Feature planning script (#630) — order matters for session turn index
 FEATURE_PLANNING_QUESTIONS: list[dict[str, Any]] = [
@@ -147,6 +187,141 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def normalize_plan_status(status: str | None) -> str:
+    """Map legacy alias statuses to canonical values (#1392)."""
+    raw = str(status).strip() if status is not None else ""
+    return STATUS_ALIASES.get(raw, raw or "pending_approval")
+
+
+def _normalize_plan_record(plan: dict[str, Any]) -> dict[str, Any]:
+    out = dict(plan)
+    out["status"] = normalize_plan_status(out.get("status"))
+    return out
+
+
+def _plan_storage_roots(base_dir: Path | None) -> tuple[Path, Path]:
+    pending_root = base_dir if base_dir is not None else PENDING_DIR
+    if pending_root.name == "pending":
+        decided_root = pending_root.parent / "decided"
+    else:
+        decided_root = pending_root / "decided"
+    return pending_root, decided_root
+
+
+def _safe_plan_id(plan_id: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]", "_", plan_id or "unknown")
+
+
+def _reconcile_pending_decided_duplicate(pending_path: Path, decided_path: Path) -> None:
+    """If crash left copies in both dirs, decided wins (#1392)."""
+    if pending_path.is_file() and decided_path.is_file():
+        try:
+            pending_path.unlink()
+        except OSError:
+            pass
+        hist_p = _plan_history_path(pending_path)
+        hist_d = _plan_history_path(decided_path)
+        if hist_p.is_file() and not hist_d.is_file():
+            try:
+                hist_d.parent.mkdir(parents=True, exist_ok=True)
+                hist_d.write_text(hist_p.read_text(encoding="utf-8"), encoding="utf-8")
+            except OSError:
+                pass
+        if hist_p.is_file():
+            try:
+                hist_p.unlink()
+            except OSError:
+                pass
+
+
+def apply_pending_plan_transition(plan: dict[str, Any], event: str) -> dict[str, Any]:
+    """Shared state transition for decide/resubmit/materialize (#1392).
+
+    Raises IllegalTransition when the event is not allowed from the current status.
+    """
+    current = normalize_plan_status(plan.get("status"))
+    new_status = PLAN_MACHINE.next(current, event)
+    out = dict(plan)
+    out["status"] = new_status
+    if new_status == "materialized":
+        out["materialized"] = True
+    elif new_status == "approved":
+        out.setdefault("materialized", False)
+    return out
+
+
+def _decision_to_event(decision: str) -> str | None:
+    dec = (decision or "").lower().strip()
+    mapping = {
+        "approve": "approve",
+        "approved": "approve",
+        "revise": "revise",
+        "reject": "reject",
+        "rejected": "reject",
+        "resubmit": "resubmit",
+        "resubmitted": "resubmit",
+        "materialize": "materialize",
+        "materialized": "materialize",
+    }
+    return mapping.get(dec)
+
+
+def _load_plan_file(path: Path) -> dict[str, Any] | None:
+    try:
+        data = load_strict(path)
+    except Exception:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+    if not isinstance(data, dict):
+        return None
+    normalized = _normalize_plan_record(data)
+    raw_status = data.get("status")
+    if raw_status in STATUS_ALIASES:
+        atomic_write_json(path, normalized)
+    return normalized
+
+
+def _persist_plan_file(path: Path, plan: dict[str, Any]) -> dict[str, Any]:
+    """Normalize status and atomically persist one plan JSON."""
+    out = _normalize_plan_record(plan)
+    out["updated_at"] = out.get("updated_at") or _now()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(path, out)
+    out["path"] = str(path)
+    return out
+
+
+def _archive_plan_to_decided(
+    plan: dict[str, Any],
+    *,
+    pending_path: Path,
+    pending_root: Path,
+) -> dict[str, Any]:
+    """Write decided/ copy first, then remove pending/ (#1392 crash-safe archive)."""
+    _pending_root, decided_root = _plan_storage_roots(pending_root)
+    decided_root.mkdir(parents=True, exist_ok=True)
+    dest = decided_root / pending_path.name
+    _reconcile_pending_decided_duplicate(pending_path, dest)
+    out = _persist_plan_file(dest, plan)
+    hist = _plan_history_path(pending_path)
+    if hist.is_file():
+        try:
+            dest_hist = _plan_history_path(dest)
+            dest_hist.write_text(hist.read_text(encoding="utf-8"), encoding="utf-8")
+            hist.unlink()
+        except OSError:
+            pass
+    if pending_path.is_file():
+        try:
+            pending_path.unlink()
+        except OSError:
+            pass
+    out["archived"] = True
+    return out
+
+
 def _split_list(text: str | None) -> list[str]:
     if not text:
         return []
@@ -207,9 +382,8 @@ def list_pending_plans(*, base_dir: Path | None = None, limit: int = 20) -> list
         return []
     rows: list[dict[str, Any]] = []
     for f in sorted(root.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
-        try:
-            data = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        data = _load_plan_file(f)
+        if not data:
             continue
         data["path"] = str(f)
         rows.append(data)
@@ -227,9 +401,8 @@ def save_pending_plan(
     root = base_dir if base_dir is not None else PENDING_DIR
     root.mkdir(parents=True, exist_ok=True)
     pid = plan.get("id") or f"planstub-{plan.get('kind', 'feature')}-{uuid.uuid4().hex[:10]}"
-    out = dict(plan)
+    out = _normalize_plan_record(dict(plan))
     out["id"] = pid
-    out["status"] = out.get("status") or "pending_approval"
     out["updated_at"] = _now()
     if "created_at" not in out:
         out["created_at"] = out["updated_at"]
@@ -243,39 +416,51 @@ def save_pending_plan(
             f"Present plan approval via ask_user_question for {out.get('id')}; "
             f"decide with plate_planning_decide / gh plate plan --decide."
         )
-    path = root / f"{re.sub(r'[^a-zA-Z0-9._-]', '_', pid)}.json"
-    path.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    out["path"] = str(path)
-    return out
+    path = root / f"{_safe_plan_id(pid)}.json"
+    return _persist_plan_file(path, out)
+
+
+def _resolve_plan_paths(
+    plan_id: str,
+    base_dir: Path | None,
+) -> tuple[Path | None, Path | None]:
+    pending_root, decided_root = _plan_storage_roots(base_dir)
+    safe = _safe_plan_id(plan_id)
+    pending_path: Path | None = pending_root / f"{safe}.json"
+    if not pending_path.is_file():
+        pending_path = None
+        if pending_root.is_dir():
+            matches = sorted(pending_root.glob(f"{safe}*.json"))
+            if matches:
+                pending_path = matches[0]
+    decided_path: Path | None = decided_root / f"{safe}.json"
+    if not decided_path.is_file():
+        decided_path = None
+        if decided_root.is_dir():
+            matches = sorted(decided_root.glob(f"{safe}*.json"))
+            if matches:
+                decided_path = matches[0]
+    return pending_path, decided_path
 
 
 def get_pending_plan(plan_id: str, *, base_dir: Path | None = None) -> dict[str, Any] | None:
     """Load one pending (or decided) plan by id."""
     if not plan_id:
         return None
-    root = base_dir if base_dir is not None else PENDING_DIR
-    safe = re.sub(r"[^a-zA-Z0-9._-]", "_", plan_id)
-    path = root / f"{safe}.json"
-    if not path.is_file():
-        # prefix / glob
-        if root.is_dir():
-            matches = sorted(root.glob(f"{safe}*.json"))
-            if not matches:
-                # also search decided sibling
-                decided = root.parent / "decided" if root.name == "pending" else root / "decided"
-                if decided.is_dir():
-                    matches = sorted(decided.glob(f"{safe}*.json"))
-                if not matches:
-                    return None
-            path = matches[0]
-        else:
-            return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        data["path"] = str(path)
-        return data
-    except (OSError, json.JSONDecodeError):
+    pending_path, decided_path = _resolve_plan_paths(plan_id, base_dir)
+    if pending_path is None and decided_path is None:
         return None
+    if pending_path is not None and decided_path is not None:
+        _reconcile_pending_decided_duplicate(pending_path, decided_path)
+        pending_path = pending_path if pending_path.is_file() else None
+    load_path = decided_path if decided_path is not None and decided_path.is_file() else pending_path
+    if load_path is None:
+        return None
+    data = _load_plan_file(load_path)
+    if not data:
+        return None
+    data["path"] = str(load_path)
+    return data
 
 
 def pending_plan_ask_user_payload(plan: dict[str, Any]) -> dict[str, Any]:
@@ -283,8 +468,8 @@ def pending_plan_ask_user_payload(plan: dict[str, Any]) -> dict[str, Any]:
     pid = str(plan.get("id") or "plan")
     kind = str(plan.get("kind") or "feature")
     title = str(plan.get("title") or "untitled plan")[:80]
-    status = str(plan.get("status") or "pending_approval")
-    if status in ("revise_requested", "revised"):
+    status = normalize_plan_status(plan.get("status"))
+    if status == "revise_requested":
         return {
             "item_id": pid,
             "item_type": "planning_approval",
@@ -395,13 +580,17 @@ def list_actionable_plans(
     if not root.is_dir():
         return []
     actionable = []
+    pending_root, decided_root = _plan_storage_roots(base_dir)
     for f in sorted(root.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
-        try:
-            data = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        decided_path = decided_root / f.name
+        _reconcile_pending_decided_duplicate(f, decided_path)
+        if not f.is_file():
             continue
-        st = str(data.get("status") or "pending_approval")
-        if st not in ("pending_approval", "pending", "", "revise_requested", "revised"):
+        data = _load_plan_file(f)
+        if not data:
+            continue
+        st = normalize_plan_status(data.get("status"))
+        if st not in ACTIONABLE_PLAN_STATUSES:
             continue
         data["path"] = str(f)
         actionable.append(data)
@@ -427,11 +616,19 @@ def resubmit_pending_plan(
     plan = get_pending_plan(plan_id, base_dir=base_dir)
     if not plan:
         return {"ok": False, "error": f"pending plan not found: {plan_id}"}
-    status = str(plan.get("status") or "")
-    if status not in ("revise_requested", "revised", "pending_approval", "pending", ""):
+    status = normalize_plan_status(plan.get("status"))
+    if status != "revise_requested":
         return {
             "ok": False,
             "error": f"cannot resubmit plan in status={status}",
+            "plan": plan,
+        }
+    try:
+        plan = apply_pending_plan_transition(plan, "resubmit")
+    except IllegalTransition as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
             "plan": plan,
         }
     if title is not None and str(title).strip():
@@ -443,7 +640,6 @@ def resubmit_pending_plan(
     except (TypeError, ValueError):
         ver = 1
     plan["version"] = ver + 1
-    plan["status"] = "pending_approval"
     plan["resubmitted_by"] = resubmitted_by
     plan["resubmit_note"] = note or None
     plan["updated_at"] = _now()
@@ -460,13 +656,13 @@ def resubmit_pending_plan(
 
     pending_root = base_dir if base_dir is not None else PENDING_DIR
     pending_root.mkdir(parents=True, exist_ok=True)
-    safe = re.sub(r"[^a-zA-Z0-9._-]", "_", str(plan.get("id") or plan_id))
-    # Prefer keep path if still under pending; else write new pending file
+    safe = _safe_plan_id(str(plan.get("id") or plan_id))
     path = Path(plan.get("path") or (pending_root / f"{safe}.json"))
-    if path.parent.name == "decided" or not str(path).startswith(str(pending_root)):
+    if path.parent.name == "decided" or not str(path.resolve()).startswith(
+        str(pending_root.resolve())
+    ):
         path = pending_root / f"{safe}.json"
-    path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    plan["path"] = str(path)
+    plan = _persist_plan_file(path, plan)
     append_plan_history(
         path,
         {
@@ -485,6 +681,66 @@ def resubmit_pending_plan(
         "plan": plan,
         "history": get_plan_history(str(plan.get("id")), base_dir=base_dir, limit=10),
         "marker": plan.get("marker") or render_plan_marker(plan),
+    }
+
+
+def record_pending_plan_materialization(
+    plan_id: str,
+    *,
+    note: str = "",
+    materialized_by: str = "host",
+    issue_refs: list[str] | None = None,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Record that the host created stub issues for an approved plan (#1392)."""
+    plan = get_pending_plan(plan_id, base_dir=base_dir)
+    if not plan:
+        return {"ok": False, "error": f"plan not found: {plan_id}"}
+    status = normalize_plan_status(plan.get("status"))
+    if status == "materialized":
+        return {"ok": True, "plan": plan, "status": status, "already_materialized": True}
+    if status != "approved":
+        return {
+            "ok": False,
+            "error": f"cannot materialize plan in status={status}",
+            "plan": plan,
+        }
+    try:
+        plan = apply_pending_plan_transition(plan, "materialize")
+    except IllegalTransition as exc:
+        return {"ok": False, "error": str(exc), "plan": plan}
+    plan["materialized_by"] = materialized_by
+    plan["materialized_at"] = _now()
+    plan["materialization_note"] = note or None
+    if issue_refs is not None:
+        plan["materialized_issue_refs"] = list(issue_refs)
+    plan["updated_at"] = plan["materialized_at"]
+    plan["ask_user_question"] = None
+
+    path = Path(plan["path"])
+    pending_root, _decided_root = _plan_storage_roots(base_dir)
+    if path.parent.name == "decided" or not path.is_file():
+        plan = _persist_plan_file(path, plan)
+    else:
+        with locked_json(path) as data:
+            data.clear()
+            data.update(_normalize_plan_record(plan))
+        plan["path"] = str(path)
+    append_plan_history(
+        path,
+        {
+            "decision": "materialized",
+            "by": materialized_by,
+            "note": note or None,
+            "issue_refs": issue_refs,
+            "plan_id": plan.get("id"),
+        },
+    )
+    return {
+        "ok": True,
+        "plan": plan,
+        "status": plan["status"],
+        "materialized": True,
     }
 
 
@@ -508,50 +764,48 @@ def decide_pending_plan(
     plan = get_pending_plan(plan_id, base_dir=base_dir)
     if not plan:
         return {"ok": False, "error": f"pending plan not found: {plan_id}"}
-    status = str(plan.get("status") or "")
-    # Allow decide from pending; reject also allowed from revise_requested
-    if status not in ("pending_approval", "pending", "", "revise_requested", "revised"):
+    status = normalize_plan_status(plan.get("status"))
+    if status not in ACTIONABLE_PLAN_STATUSES:
         return {
             "ok": False,
             "error": f"plan already decided: status={status}",
             "plan": plan,
         }
-    dec = (decision or "").lower().strip()
-    mapping = {
-        "approve": "approved",
-        "approved": "approved",
-        "revise": "revise_requested",
-        "reject": "rejected",
-        "rejected": "rejected",
-    }
-    if dec not in mapping:
+    event = _decision_to_event(decision)
+    if event is None or event in ("resubmit", "materialize"):
         return {
             "ok": False,
             "error": f"invalid decision '{decision}'; use approve|revise|reject",
         }
-    # Cannot approve while still revise_requested without resubmit
-    if mapping[dec] == "approved" and status in ("revise_requested", "revised"):
-        return {
-            "ok": False,
-            "error": "plan has revise_requested; resubmit before approve",
-            "plan": plan,
-            "next_steps": [
-                f"plate_planning_resubmit {plan_id}",
-                "Then plate_planning_decide approve",
-            ],
-        }
-    plan["status"] = mapping[dec]
+    try:
+        plan = apply_pending_plan_transition(plan, event)
+    except IllegalTransition as exc:
+        err = str(exc)
+        if event == "approve" and status == "revise_requested":
+            return {
+                "ok": False,
+                "error": "plan has revise_requested; resubmit before approve",
+                "plan": plan,
+                "next_steps": [
+                    f"plate_planning_resubmit {plan_id}",
+                    "Then plate_planning_decide approve",
+                ],
+            }
+        return {"ok": False, "error": err, "plan": plan}
+    dec = (decision or "").lower().strip()
     plan["decided_by"] = decided_by
     plan["decision_note"] = note or None
     plan["decided_at"] = _now()
     plan["updated_at"] = plan["decided_at"]
 
     pending_root = base_dir if base_dir is not None else PENDING_DIR
-    path = Path(plan.get("path") or (pending_root / f"{re.sub(r'[^a-zA-Z0-9._-]', '_', plan['id'])}.json"))
+    safe = _safe_plan_id(str(plan.get("id") or plan_id))
+    path = Path(plan.get("path") or (pending_root / f"{safe}.json"))
+    if path.parent.name == "decided":
+        path = pending_root / f"{safe}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
 
     if plan["status"] == "revise_requested":
-        # Stay actionable in pending for feed + resubmit
         plan["ask_user_question"] = pending_plan_ask_user_payload(plan)
         plan["approval_prompt"] = plan["ask_user_question"].get("question")
         plan["prompt_segment"] = (
@@ -559,8 +813,7 @@ def decide_pending_plan(
             f"or resume session {plan.get('session_id')}."
         )
         plan["archived"] = False
-        path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        plan["path"] = str(path)
+        plan = _persist_plan_file(path, plan)
         append_plan_history(
             path,
             {
@@ -573,7 +826,8 @@ def decide_pending_plan(
         )
     else:
         plan["ask_user_question"] = None
-        path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if plan["status"] == "approved":
+            plan.setdefault("materialized", False)
         append_plan_history(
             path,
             {
@@ -586,29 +840,9 @@ def decide_pending_plan(
             },
         )
         if archive and plan["status"] in ("approved", "rejected"):
-            decided_root = (
-                pending_root.parent / "decided"
-                if pending_root.name == "pending"
-                else pending_root / "decided"
-            )
-            decided_root.mkdir(parents=True, exist_ok=True)
-            dest = decided_root / path.name
-            dest.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
-            # move history sidecar if present
-            hist = _plan_history_path(path)
-            if hist.is_file():
-                try:
-                    dest_hist = _plan_history_path(dest)
-                    dest_hist.write_text(hist.read_text(encoding="utf-8"), encoding="utf-8")
-                    hist.unlink()
-                except OSError:
-                    pass
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            plan["path"] = str(dest)
-            plan["archived"] = True
+            plan = _archive_plan_to_decided(plan, pending_path=path, pending_root=pending_root)
+        else:
+            plan = _persist_plan_file(path, plan)
 
     next_steps: list[str] = []
     if plan["status"] == "approved":
@@ -672,14 +906,14 @@ def planning_feed_items(
     items: list[dict[str, Any]] = []
     # Actionable = pending_approval + revise_requested (#630 harden)
     for pl in list_actionable_plans(base_dir=pending_dir, limit=limit):
-        st = str(pl.get("status") or "pending_approval")
+        st = normalize_plan_status(pl.get("status"))
         # Epic/release pending plans are owned by er_planning_feed_items (#629/#640)
         kind = str(pl.get("kind") or "feature")
         if kind in ("epic", "release"):
             continue
         auj = pl.get("ask_user_question") or pending_plan_ask_user_payload(pl)
         pid = str(pl.get("id") or "plan")
-        revised = st in ("revise_requested", "revised")
+        revised = st == "revise_requested"
         items.append(
             {
                 "id": pid,
