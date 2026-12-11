@@ -800,10 +800,12 @@ class TestModuleEntrypoint(unittest.TestCase):
     
     def test_module_entrypoint_help(self):
         """Test that python -m plate_core.cli migrate-docs-namespace --help works."""
+        repo_root = Path(__file__).resolve().parents[1]
         result = subprocess.run(
             [sys.executable, "-m", "plate_core.cli", "migrate-docs-namespace", "--help"],
             capture_output=True,
             text=True,
+            env={"PYTHONPATH": str(repo_root / "src"), **dict(__import__("os").environ)},
         )
         self.assertEqual(result.returncode, 0, "Should exit with 0 for --help")
         self.assertIn("migrate-docs-namespace", result.stdout, "Should show command help")

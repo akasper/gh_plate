@@ -1,0 +1,6 @@
+{
+  "change_type": "hardening",
+  "issue": 1371,
+  "summary": "PM assignment queue uses PM_ASSIGNMENT_MACHINE for validated status transitions; complete_assignment rejects unknown/illegal statuses and ambiguous id prefixes.",
+  "verification": "tests/test_pm_assignment_state_machine_1371.py + existing tests/test_pm.py"
+}

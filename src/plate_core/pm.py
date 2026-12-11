@@ -23,7 +23,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .state_store import CorruptStateError, load_strict, locked_json
+from .state_store import (
+    CorruptStateError,
+    IllegalTransition,
+    Machine,
+    assert_terminal_states_have_no_outgoing,
+    load_strict,
+    locked_json,
+)
 
 PM_DIR = Path(".agentic/pm")
 QUEUE_FILE = "queue.json"
@@ -153,6 +160,132 @@ def _now() -> str:
 # Durable queue rows that still need PM attention (what_next / status routing).
 ACTIVE_QUEUE_STATUSES = frozenset({"proposed", "delegated", "blocked"})
 
+# PM assignment queue state machine (#1371)
+PM_ASSIGNMENT_STATUS_DOC = "proposed | delegated | blocked | done | cancelled"
+
+PM_ASSIGNMENT_MACHINE = Machine(
+    name="pm_assignment",
+    states=("proposed", "delegated", "blocked", "done", "cancelled"),
+    initial="proposed",
+    terminal=("done", "cancelled"),
+    table=(
+        ("proposed", "dispatch_ok", "delegated"),
+        ("blocked", "dispatch_ok", "delegated"),
+        ("proposed", "block", "blocked"),
+        ("delegated", "block", "blocked"),
+        ("blocked", "unblock", "proposed"),
+        ("delegated", "complete", "done"),
+        *[(s, "cancel", "cancelled") for s in ("proposed", "delegated", "blocked")],
+    ),
+)
+assert_terminal_states_have_no_outgoing(PM_ASSIGNMENT_MACHINE)
+
+PM_APPROVE_RUN_ALIASES = frozenset(
+    {"run", "approve", "approved", "approve_run", "approve-and-run"}
+)
+
+PM_COMPLETE_STATUS_TO_EVENT: dict[str, str] = {
+    "done": "complete",
+    "cancelled": "cancel",
+    "cancel": "cancel",
+    "blocked": "block",
+    "proposed": "unblock",
+}
+
+
+def normalize_pm_assignment_status(raw: str) -> str:
+    status = (raw or PM_ASSIGNMENT_MACHINE.initial).lower().strip()
+    if status not in PM_ASSIGNMENT_MACHINE.states:
+        raise IllegalTransition(f"pm_assignment: unknown state {status!r}")
+    return status
+
+
+def pm_assignment_event(
+    asg: dict[str, Any],
+    event: str,
+    *,
+    block_reason: str | None = None,
+) -> None:
+    """Apply one PM queue transition; raises ``IllegalTransition`` when illegal."""
+    current = normalize_pm_assignment_status(str(asg.get("status") or PM_ASSIGNMENT_MACHINE.initial))
+    new_status = PM_ASSIGNMENT_MACHINE.next(current, event)
+    asg["status"] = new_status
+    asg["updated_at"] = _now()
+    if block_reason is not None and new_status == "blocked":
+        asg.setdefault("packet", {})["block_reason"] = block_reason
+
+
+def pm_assignment_transition_error(
+    asg: dict[str, Any],
+    event: str,
+    exc: IllegalTransition,
+) -> dict[str, Any]:
+    cur = str(asg.get("status") or "")
+    try:
+        from_state = normalize_pm_assignment_status(cur)
+    except IllegalTransition:
+        from_state = cur
+    return {
+        "ok": False,
+        "error": str(exc),
+        "illegal_transition": True,
+        "from_state": from_state,
+        "event": event,
+    }
+
+
+def quarantine_unknown_pm_assignment_status(asg: dict[str, Any]) -> bool:
+    """On load: move unknown status rows to blocked with structured quarantine."""
+    if not isinstance(asg, dict):
+        return False
+    raw = str(asg.get("status") or "")
+    try:
+        normalize_pm_assignment_status(raw)
+        return False
+    except IllegalTransition:
+        asg["status"] = "blocked"
+        pkt = asg.setdefault("packet", {})
+        if isinstance(pkt, dict):
+            pkt["block_reason"] = "unknown_status"
+            pkt["status_quarantine"] = raw or None
+        asg["updated_at"] = _now()
+        return True
+
+
+def resolve_pm_assignment_id(
+    assignments: list[dict[str, Any]],
+    assignment_id: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Exact id match first; unique prefix only — reject ambiguous prefixes (#1371)."""
+    aid = str(assignment_id or "")
+    if not aid:
+        return None, {"ok": False, "error": "assignment_id required"}
+
+    exact = [a for a in assignments if a.get("assignment_id") == aid]
+    if len(exact) == 1:
+        return exact[0], None
+    if len(exact) > 1:
+        return None, {
+            "ok": False,
+            "error": f"ambiguous assignment_id: {aid!r}",
+            "matches": [a.get("assignment_id") for a in exact],
+        }
+
+    prefix_matches = [
+        a
+        for a in assignments
+        if str(a.get("assignment_id") or "").startswith(aid)
+    ]
+    if len(prefix_matches) == 1:
+        return prefix_matches[0], None
+    if len(prefix_matches) > 1:
+        return None, {
+            "ok": False,
+            "error": f"ambiguous assignment_id prefix: {aid!r}",
+            "matches": [a.get("assignment_id") for a in prefix_matches],
+        }
+    return None, {"ok": False, "error": f"assignment not found: {aid}"}
+
 
 def _ensure_pm_dir(base: Path | None = None) -> Path:
     d = base or PM_DIR
@@ -224,11 +357,12 @@ def migrate_legacy_risk_off_blocked_assignment(asg: dict[str, Any]) -> bool:
     # Keep real budget blocks
     if "blocked: est" in rat or "budget remaining" in rat.lower():
         return False
-    asg["status"] = "proposed"
+    pm_assignment_event(asg, "unblock")
     pkt = asg.setdefault("packet", {})
     if isinstance(pkt, dict):
         pkt["auto_delegate"] = False
         pkt["migrated_from"] = "legacy_risk_off_blocked"
+        pkt.pop("block_reason", None)
     asg["rationale"] = rat.replace(
         "blocked: risk_tolerance=off",
         "auto-delegate disabled: risk_tolerance=off (migrated from legacy blocked)",
@@ -799,6 +933,8 @@ class ProjectManager:
         # Heal pre-#890 queue rows blocked solely for risk=off → proposed (#889/#660)
         changed = False
         for r in out:
+            if quarantine_unknown_pm_assignment_status(r):
+                changed = True
             if migrate_legacy_risk_off_blocked_assignment(r):
                 changed = True
         if changed:
@@ -908,10 +1044,15 @@ class ProjectManager:
                 continue
             if cp_st in ("rejected", "cancelled"):
                 if not dry_run:
-                    asg["status"] = "cancelled" if cp_st == "cancelled" else "blocked"
-                    asg["updated_at"] = _now()
-                    asg.setdefault("packet", {})["checkpoint_decision"] = cp_st
-                    changed = True
+                    event = "cancel" if cp_st == "cancelled" else "block"
+                    br = None if cp_st == "cancelled" else "checkpoint_rejected"
+                    try:
+                        pm_assignment_event(asg, event, block_reason=br)
+                    except IllegalTransition:
+                        pass
+                    else:
+                        asg.setdefault("packet", {})["checkpoint_decision"] = cp_st
+                        changed = True
                 results.append(
                     {
                         "assignment_id": asg.get("assignment_id"),
@@ -949,8 +1090,17 @@ class ProjectManager:
                 results.append(row)
                 continue
 
-            asg["status"] = "delegated"
-            asg["updated_at"] = _now()
+            try:
+                pm_assignment_event(asg, "dispatch_ok")
+            except IllegalTransition:
+                results.append(
+                    {
+                        "assignment_id": asg.get("assignment_id"),
+                        "ok": False,
+                        "error": f"cannot promote from {asg.get('status')!r}",
+                    }
+                )
+                continue
             asg.setdefault("packet", {})["checkpoint_decision"] = "approved"
             changed = True
 
@@ -1045,15 +1195,10 @@ class ProjectManager:
         """
         do_fleet = self.dispatch_fleet if dispatch_fleet is None else bool(dispatch_fleet)
         do_loops = self.dispatch_loops if dispatch_loops is None else bool(dispatch_loops)
-        found: dict[str, Any] | None = None
-        for a in self._assignments:
-            if a.get("assignment_id") == assignment_id or str(a.get("assignment_id", "")).startswith(
-                str(assignment_id)
-            ):
-                found = a
-                break
-        if not found:
-            return {"ok": False, "error": f"assignment not found: {assignment_id}"}
+        found, resolve_err = resolve_pm_assignment_id(self._assignments, assignment_id)
+        if resolve_err:
+            return resolve_err
+        assert found is not None
 
         cur = str(found.get("status") or "")
         if cur in ("done", "cancelled"):
@@ -1116,8 +1261,10 @@ class ProjectManager:
             except Exception:
                 budget_remaining = None
 
-        found["status"] = "delegated"
-        found["updated_at"] = _now()
+        try:
+            pm_assignment_event(found, "dispatch_ok")
+        except IllegalTransition as exc:
+            return pm_assignment_transition_error(found, "dispatch_ok", exc)
         pkt = found.setdefault("packet", {})
         pkt["auto_delegate"] = True
         pkt["human_approved"] = True
@@ -1154,7 +1301,10 @@ class ProjectManager:
                     found["fleet_handoff_id"] = hid
                     pkt["fleet_handoff_id"] = hid
                 elif ho.get("blocked"):
-                    found["status"] = "blocked"
+                    try:
+                        pm_assignment_event(found, "block", block_reason="dispatch_failed")
+                    except IllegalTransition:
+                        pass
                     pkt["fleet_block"] = ho.get("error")
                     out["ok"] = False
                     out["error"] = ho.get("error") or "fleet handoff blocked"
@@ -1189,7 +1339,10 @@ class ProjectManager:
                     pkt["loop_run_id"] = loop_out.get("run_id")
                     pkt["loop_kind"] = loop_out.get("loop_kind")
                     if loop_out.get("blocked"):
-                        found["status"] = "blocked"
+                        try:
+                            pm_assignment_event(found, "block", block_reason="dispatch_failed")
+                        except IllegalTransition:
+                            pass
                         pkt["loop_block"] = loop_out.get("error")
             except Exception as exc:
                 out["loop"] = {"ok": False, "error": str(exc)}
@@ -1238,29 +1391,36 @@ class ProjectManager:
         """Mark an assignment done/cancelled, or Approve & run via status=run|approve."""
         st = (status or "done").lower().strip()
         # Explicit human Approve & run (TUI option + plate_pm_complete status=run)
-        if st in ("run", "approve", "approved", "approve_run", "approve-and-run"):
+        if st in PM_APPROVE_RUN_ALIASES:
             return self.approve_and_run_assignment(
                 assignment_id,
                 note=note,
                 dispatch_fleet=dispatch_fleet,
                 dispatch_loops=dispatch_loops,
             )
-        allowed = {"done", "cancelled", "blocked", "proposed", "delegated"}
-        if st not in allowed:
-            st = "done"
-        found: dict[str, Any] | None = None
-        for a in self._assignments:
-            if a.get("assignment_id") == assignment_id or str(a.get("assignment_id", "")).startswith(
-                assignment_id
-            ):
-                a["status"] = st
-                a["updated_at"] = _now()
-                if note:
-                    a.setdefault("packet", {})["completion_note"] = note
-                found = a
-                break
-        if not found:
-            return {"ok": False, "error": f"assignment not found: {assignment_id}"}
+        event = PM_COMPLETE_STATUS_TO_EVENT.get(st)
+        if event is None:
+            return {
+                "ok": False,
+                "error": f"unknown completion status {st!r}; allowed: "
+                f"{', '.join(sorted(PM_COMPLETE_STATUS_TO_EVENT))} "
+                f"or approve aliases {', '.join(sorted(PM_APPROVE_RUN_ALIASES))}",
+                "allowed_statuses": sorted(PM_COMPLETE_STATUS_TO_EVENT.keys()),
+            }
+        found, resolve_err = resolve_pm_assignment_id(self._assignments, assignment_id)
+        if resolve_err:
+            return resolve_err
+        assert found is not None
+        try:
+            normalize_pm_assignment_status(str(found.get("status") or ""))
+        except IllegalTransition as exc:
+            return pm_assignment_transition_error(found, event, exc)
+        try:
+            pm_assignment_event(found, event)
+        except IllegalTransition as exc:
+            return pm_assignment_transition_error(found, event, exc)
+        if note:
+            found.setdefault("packet", {})["completion_note"] = note
         self._save_queue()
         _ledger_pm(
             "pm_complete_assignment",
@@ -1342,15 +1502,17 @@ class ProjectManager:
                 completed = False
                 terminal = stage in ("approved", "rejected", "reject", "cancelled")
                 if complete_when_done and terminal:
-                    asg["status"] = "done" if stage == "approved" else "cancelled"
-                    if stage in ("rejected", "reject"):
-                        asg["status"] = "cancelled"
-                    asg["updated_at"] = _now()
-                    asg.setdefault("packet", {})["completion_note"] = (
-                        f"artifact {rid} → {stage}"
-                    )
-                    completed = True
-                    changed = True
+                    event = "complete" if stage == "approved" else "cancel"
+                    try:
+                        pm_assignment_event(asg, event)
+                    except IllegalTransition:
+                        pass
+                    else:
+                        asg.setdefault("packet", {})["completion_note"] = (
+                            f"artifact {rid} → {stage}"
+                        )
+                        completed = True
+                        changed = True
                 else:
                     asg["updated_at"] = _now()
                     changed = True
@@ -1419,13 +1581,16 @@ class ProjectManager:
             if complete_when_done and (
                 run_status == "done" or stage == "done"
             ):
-                asg["status"] = "done"
-                asg["updated_at"] = _now()
-                asg.setdefault("packet", {})["completion_note"] = (
-                    f"loop {kind} {rid} reached done"
-                )
-                completed = True
-                changed = True
+                try:
+                    pm_assignment_event(asg, "complete")
+                except IllegalTransition:
+                    pass
+                else:
+                    asg.setdefault("packet", {})["completion_note"] = (
+                        f"loop {kind} {rid} reached done"
+                    )
+                    completed = True
+                    changed = True
             elif tick.get("advance") and (tick.get("advance") or {}).get("advanced"):
                 changed = True
                 asg["updated_at"] = _now()
@@ -1868,122 +2033,149 @@ class ProjectManager:
                             "packet", {}
                         ).get("auto_delegate", not needs_cp)
                     else:
-                        asg["status"] = "delegated"
+                        delegated_ok = False
                         try:
-                            from .baseline_catalog import delegate_to_agent
-
-                            delegate_to_agent(
-                                agent_id="plate",
-                                prompt_segment=asg["packet"].get("prompt_segment", ""),
-                                context={
-                                    "pm_assignment": asg["assignment_id"],
-                                    "persona": asg["agent_id"],
-                                    "work_type": asg["work_type"],
-                                },
-                            )
-                        except Exception:
-                            pass
-                        # #660/#644: open durable fleet handoff for multi-agent execution
-                        if do_fleet:
+                            pm_assignment_event(asg, "dispatch_ok")
+                            delegated_ok = asg.get("status") == "delegated"
+                        except IllegalTransition:
+                            delegated_ok = False
+                        if delegated_ok:
                             try:
-                                from .fleet import handoff_from_pm_assignment
+                                from .baseline_catalog import delegate_to_agent
 
-                                ho = handoff_from_pm_assignment(
-                                    asg,
-                                    budget_remaining=budget,
-                                    open_checkpoint=bool(asg.get("requires_checkpoint")),
-                                    base_dir=self.fleet_base_dir,
-                                    record_ledger=True,
+                                delegate_to_agent(
+                                    agent_id="plate",
+                                    prompt_segment=asg["packet"].get("prompt_segment", ""),
+                                    context={
+                                        "pm_assignment": asg["assignment_id"],
+                                        "persona": asg["agent_id"],
+                                        "work_type": asg["work_type"],
+                                    },
                                 )
-                                if ho.get("ok"):
-                                    hid = (ho.get("handoff") or {}).get("handoff_id")
-                                    asg["fleet_handoff_id"] = hid
-                                    asg.setdefault("packet", {})["fleet_handoff_id"] = hid
-                                    if ho.get("checkpoint_id"):
-                                        asg.setdefault("packet", {})[
-                                            "fleet_checkpoint_id"
-                                        ] = ho["checkpoint_id"]
-                                    fleet_handoffs.append(
-                                        {
-                                            "assignment_id": asg.get("assignment_id"),
-                                            "handoff_id": hid,
-                                            "to_agent": (ho.get("handoff") or {}).get(
-                                                "to_agent"
-                                            ),
-                                            "status": (ho.get("handoff") or {}).get(
-                                                "status"
-                                            ),
-                                            "checkpoint_id": ho.get("checkpoint_id"),
-                                        }
+                            except Exception:
+                                pass
+                            # #660/#644: open durable fleet handoff for multi-agent execution
+                            if do_fleet:
+                                try:
+                                    from .fleet import handoff_from_pm_assignment
+
+                                    ho = handoff_from_pm_assignment(
+                                        asg,
+                                        budget_remaining=budget,
+                                        open_checkpoint=bool(asg.get("requires_checkpoint")),
+                                        base_dir=self.fleet_base_dir,
+                                        record_ledger=True,
                                     )
-                                elif ho.get("blocked"):
-                                    asg["status"] = "blocked"
-                                    asg.setdefault("packet", {})["fleet_block"] = ho.get(
-                                        "error"
-                                    )
-                                    blocked.append(asg["assignment_id"])
-                            except Exception as exc:
-                                asg.setdefault("packet", {})["fleet_error"] = str(exc)
-                        # #660/#638/#639: open durable feature/bug loop for implement/bugfix
-                        if do_loops and asg.get("status") == "delegated":
-                            try:
-                                asg["risk_tolerance"] = status.risk_tolerance
-                                loop_out = dispatch_loop_from_assignment(
-                                    asg,
-                                    budget_remaining=budget,
-                                    feature_loop_base_dir=self.feature_loop_base_dir,
-                                    bug_loop_base_dir=self.bug_loop_base_dir,
-                                    artifact_base_dir=self.artifact_base_dir,
-                                    budget_base_dir=self.budget_base_dir,
-                                    record_ledger=True,
-                                )
-                                if loop_out.get("skipped"):
-                                    asg.setdefault("packet", {})["loop_skip"] = loop_out.get(
-                                        "reason"
-                                    )
-                                elif loop_out.get("ok") or loop_out.get("run_id"):
-                                    asg["loop_run_id"] = loop_out.get("run_id")
-                                    asg["loop_kind"] = loop_out.get("loop_kind")
-                                    asg.setdefault("packet", {})["loop_run_id"] = loop_out.get(
-                                        "run_id"
-                                    )
-                                    asg.setdefault("packet", {})["loop_kind"] = loop_out.get(
-                                        "loop_kind"
-                                    )
-                                    asg.setdefault("packet", {})["loop_stage"] = loop_out.get(
-                                        "stage"
-                                    )
-                                    if loop_out.get("loop_kind") == "artifact":
-                                        asg.setdefault("packet", {})[
-                                            "artifact_proposal_id"
-                                        ] = loop_out.get("run_id")
-                                        if loop_out.get("ask_user_question"):
+                                    if ho.get("ok"):
+                                        hid = (ho.get("handoff") or {}).get("handoff_id")
+                                        asg["fleet_handoff_id"] = hid
+                                        asg.setdefault("packet", {})["fleet_handoff_id"] = hid
+                                        if ho.get("checkpoint_id"):
                                             asg.setdefault("packet", {})[
-                                                "artifact_ask_user_question"
-                                            ] = loop_out["ask_user_question"]
-                                    if loop_out.get("blocked"):
-                                        asg["status"] = "blocked"
+                                                "fleet_checkpoint_id"
+                                            ] = ho["checkpoint_id"]
+                                        fleet_handoffs.append(
+                                            {
+                                                "assignment_id": asg.get("assignment_id"),
+                                                "handoff_id": hid,
+                                                "to_agent": (ho.get("handoff") or {}).get(
+                                                    "to_agent"
+                                                ),
+                                                "status": (ho.get("handoff") or {}).get(
+                                                    "status"
+                                                ),
+                                                "checkpoint_id": ho.get("checkpoint_id"),
+                                            }
+                                        )
+                                    elif ho.get("blocked"):
+                                        try:
+                                            pm_assignment_event(
+                                                asg,
+                                                "block",
+                                                block_reason="dispatch_failed",
+                                            )
+                                        except IllegalTransition:
+                                            pass
+                                        asg.setdefault("packet", {})["fleet_block"] = ho.get(
+                                            "error"
+                                        )
+                                        blocked.append(asg["assignment_id"])
+                                except Exception as exc:
+                                    asg.setdefault("packet", {})["fleet_error"] = str(exc)
+                            # #660/#638/#639: open durable feature/bug loop for implement/bugfix
+                            if do_loops and asg.get("status") == "delegated":
+                                try:
+                                    asg["risk_tolerance"] = status.risk_tolerance
+                                    loop_out = dispatch_loop_from_assignment(
+                                        asg,
+                                        budget_remaining=budget,
+                                        feature_loop_base_dir=self.feature_loop_base_dir,
+                                        bug_loop_base_dir=self.bug_loop_base_dir,
+                                        artifact_base_dir=self.artifact_base_dir,
+                                        budget_base_dir=self.budget_base_dir,
+                                        record_ledger=True,
+                                    )
+                                    if loop_out.get("skipped"):
+                                        asg.setdefault("packet", {})["loop_skip"] = loop_out.get(
+                                            "reason"
+                                        )
+                                    elif loop_out.get("ok") or loop_out.get("run_id"):
+                                        asg["loop_run_id"] = loop_out.get("run_id")
+                                        asg["loop_kind"] = loop_out.get("loop_kind")
+                                        asg.setdefault("packet", {})["loop_run_id"] = loop_out.get(
+                                            "run_id"
+                                        )
+                                        asg.setdefault("packet", {})["loop_kind"] = loop_out.get(
+                                            "loop_kind"
+                                        )
+                                        asg.setdefault("packet", {})["loop_stage"] = loop_out.get(
+                                            "stage"
+                                        )
+                                        if loop_out.get("loop_kind") == "artifact":
+                                            asg.setdefault("packet", {})[
+                                                "artifact_proposal_id"
+                                            ] = loop_out.get("run_id")
+                                            if loop_out.get("ask_user_question"):
+                                                asg.setdefault("packet", {})[
+                                                    "artifact_ask_user_question"
+                                                ] = loop_out["ask_user_question"]
+                                        if loop_out.get("blocked"):
+                                            try:
+                                                pm_assignment_event(
+                                                    asg,
+                                                    "block",
+                                                    block_reason="dispatch_failed",
+                                                )
+                                            except IllegalTransition:
+                                                pass
+                                            asg.setdefault("packet", {})["loop_block"] = loop_out.get(
+                                                "error"
+                                            )
+                                            blocked.append(asg["assignment_id"])
+                                        loop_dispatches.append(
+                                            {
+                                                "assignment_id": asg.get("assignment_id"),
+                                                "loop_kind": loop_out.get("loop_kind"),
+                                                "run_id": loop_out.get("run_id"),
+                                                "stage": loop_out.get("stage"),
+                                                "blocked": bool(loop_out.get("blocked")),
+                                            }
+                                        )
+                                    elif loop_out.get("blocked"):
+                                        try:
+                                            pm_assignment_event(
+                                                asg,
+                                                "block",
+                                                block_reason="dispatch_failed",
+                                            )
+                                        except IllegalTransition:
+                                            pass
                                         asg.setdefault("packet", {})["loop_block"] = loop_out.get(
                                             "error"
                                         )
                                         blocked.append(asg["assignment_id"])
-                                    loop_dispatches.append(
-                                        {
-                                            "assignment_id": asg.get("assignment_id"),
-                                            "loop_kind": loop_out.get("loop_kind"),
-                                            "run_id": loop_out.get("run_id"),
-                                            "stage": loop_out.get("stage"),
-                                            "blocked": bool(loop_out.get("blocked")),
-                                        }
-                                    )
-                                elif loop_out.get("blocked"):
-                                    asg["status"] = "blocked"
-                                    asg.setdefault("packet", {})["loop_block"] = loop_out.get(
-                                        "error"
-                                    )
-                                    blocked.append(asg["assignment_id"])
-                            except Exception as exc:
-                                asg.setdefault("packet", {})["loop_error"] = str(exc)
+                                except Exception as exc:
+                                    asg.setdefault("packet", {})["loop_error"] = str(exc)
             asg["ask_user_question"] = build_assignment_tui(asg)
             new_assignments.append(asg)
             seen.add(str(asg.get("work_id") or ""))
