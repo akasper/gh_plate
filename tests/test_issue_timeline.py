@@ -6,11 +6,13 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
-from plate_core.issue_lifecycle_events import append_issue_lifecycle_event
+from plate_core.issue_lifecycle_events import append_issue_lifecycle_event, mint_ulid
 from plate_core.issue_timeline import (
     COMPACT_BYTE_BUDGET,
     build_issue_timeline,
+    decode_ulid_timestamp_ms,
     render_compact,
 )
 
@@ -35,6 +37,33 @@ _EVENT_KEYS = frozenset(
 
 
 class IssueTimelineTests(unittest.TestCase):
+    def test_decode_ulid_timestamp_round_trip(self):
+        known_ms = 1_767_008_156_421
+        ulid = mint_ulid(known_ms)
+        self.assertEqual(decode_ulid_timestamp_ms(ulid), known_ms)
+
+    def test_timeline_formats_known_ulid_time_et(self):
+        known_ms = 1_767_008_156_421
+        repo = "o/r"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            with mock.patch(
+                "plate_core.issue_lifecycle_events.mint_ulid",
+                return_value=mint_ulid(known_ms),
+            ):
+                append_issue_lifecycle_event(
+                    repo,
+                    1,
+                    event_type="state_transition",
+                    summary="known-time",
+                    plate_root=root,
+                    transition_id="t",
+                )
+            timeline = build_issue_timeline(repo, 1, plate_root=root)
+            self.assertEqual(timeline["events"][0]["time"], "2025-12-29 06:35 ET")
+            self.assertNotIn("1984", timeline["events"][0]["time"])
+
     def test_timeline_orders_by_marker_version(self):
         repo = "o/r"
         with TemporaryDirectory() as tmp:
@@ -72,6 +101,32 @@ class IssueTimelineTests(unittest.TestCase):
             versions = [e["marker_version"] for e in timeline["events"]]
             self.assertEqual(versions, [1, 2, 3])
 
+    def test_timeline_mixed_versioned_and_unversioned_keeps_append_order(self):
+        repo = "o/r"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            append_issue_lifecycle_event(
+                repo,
+                8,
+                event_type="pm_decision",
+                summary="old-unversioned",
+                plate_root=root,
+            )
+            append_issue_lifecycle_event(
+                repo,
+                8,
+                event_type="state_transition",
+                summary="new-versioned",
+                plate_root=root,
+                extra={"marker_version": 1},
+                transition_id="mv1",
+            )
+            timeline = build_issue_timeline(repo, 8, plate_root=root)
+            self.assertEqual(
+                [e["summary"] for e in timeline["events"]],
+                ["old-unversioned", "new-versioned"],
+            )
+
     def test_timeline_orders_unversioned_by_append_order(self):
         repo = "o/r"
         with TemporaryDirectory() as tmp:
@@ -86,6 +141,51 @@ class IssueTimelineTests(unittest.TestCase):
                 )
             timeline = build_issue_timeline(repo, 2, plate_root=root)
             self.assertEqual([e["summary"] for e in timeline["events"]], ["a", "b", "c"])
+
+    def test_timeline_reads_log_from_subdirectory_via_git_toplevel(self):
+        repo = "o/r"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "src" / "nested"
+            sub.mkdir(parents=True)
+            (root / ".git").mkdir()
+            append_issue_lifecycle_event(
+                repo,
+                3,
+                event_type="error",
+                summary="seen-from-subdir",
+                plate_root=root,
+            )
+            with mock.patch(
+                "plate_core.issue_timeline.resolve_events_plate_root",
+                return_value=root,
+            ):
+                with mock.patch("pathlib.Path.cwd", return_value=sub):
+                    timeline = build_issue_timeline(repo, 3)
+            self.assertEqual(timeline["count"], 1)
+            self.assertEqual(timeline["events"][0]["summary"], "seen-from-subdir")
+
+    def test_timeline_tolerates_non_numeric_seq(self):
+        repo = "o/r"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / ".agentic" / "events" / "o-r" / "issue-1.jsonl"
+            log.parent.mkdir(parents=True)
+            log.write_text(
+                json.dumps(
+                    {
+                        "event_id": mint_ulid(1_700_000_000_000),
+                        "type": "error",
+                        "summary": "bad-seq",
+                        "seq": "not-a-number",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            timeline = build_issue_timeline(repo, 1, plate_root=root)
+            self.assertEqual(timeline["count"], 1)
+            self.assertEqual(timeline["events"][0]["seq"], 0)
 
     def test_timeline_compact_under_2kb_for_50_events(self):
         repo = "o/r"
@@ -120,28 +220,33 @@ class IssueTimelineTests(unittest.TestCase):
 
     def test_timeline_json_schema(self):
         repo = "o/r"
+        known_ms = 1_767_008_156_421
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            append_issue_lifecycle_event(
-                repo,
-                5,
-                event_type="lease_take",
-                summary="lease",
-                plate_root=root,
-                extra={
-                    "marker_version": 1,
-                    "from": "ready",
-                    "to": "in_progress",
-                    "owner": "o1",
-                    "actor": "a1",
-                    "spend": 1.25,
-                    "allocation": 10.0,
-                    "lease_id": "L1",
-                    "lease_class": "agent-seat",
-                },
-                links={"issue": "https://github.com/o/r/issues/5"},
-                transition_id="lease-1",
-            )
+            with mock.patch(
+                "plate_core.issue_lifecycle_events.mint_ulid",
+                return_value=mint_ulid(known_ms),
+            ):
+                append_issue_lifecycle_event(
+                    repo,
+                    5,
+                    event_type="lease_take",
+                    summary="lease",
+                    plate_root=root,
+                    extra={
+                        "marker_version": 1,
+                        "from": "ready",
+                        "to": "in_progress",
+                        "owner": "o1",
+                        "actor": "a1",
+                        "spend": 1.25,
+                        "allocation": 10.0,
+                        "lease_id": "L1",
+                        "lease_class": "agent-seat",
+                    },
+                    links={"issue": "https://github.com/o/r/issues/5"},
+                    transition_id="lease-1",
+                )
             timeline = build_issue_timeline(repo, 5, plate_root=root)
             self.assertEqual(set(timeline.keys()), {"repo", "issue", "events", "count"})
             self.assertEqual(timeline["repo"], repo)
@@ -158,8 +263,7 @@ class IssueTimelineTests(unittest.TestCase):
             self.assertEqual(event["allocation"], 10.0)
             self.assertEqual(event["lease_id"], "L1")
             self.assertEqual(event["lease_class"], "agent-seat")
-            self.assertIsInstance(event["time"], str)
-            self.assertIn("ET", event["time"])
+            self.assertEqual(event["time"], "2025-12-29 06:35 ET")
             json.dumps(timeline)
 
     def test_timeline_empty_issue(self):
@@ -170,3 +274,20 @@ class IssueTimelineTests(unittest.TestCase):
             self.assertEqual(timeline["count"], 0)
             self.assertEqual(timeline["events"], [])
             self.assertEqual(render_compact(timeline), "")
+
+    def test_cmd_issue_timeline_empty_message(self):
+        from argparse import Namespace
+
+        from plate_core.cli import cmd_issue_timeline
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch(
+                "plate_core.issue_timeline.resolve_events_plate_root",
+                return_value=root,
+            ), mock.patch("plate_core.cli.resolve_repo", return_value="o/r"):
+                buf = []
+                with mock.patch("builtins.print", side_effect=buf.append):
+                    code = cmd_issue_timeline(Namespace(repo=None, issue=99, json=False))
+        self.assertEqual(code, 0)
+        self.assertEqual(buf, ["no lifecycle events for o/r#99"])

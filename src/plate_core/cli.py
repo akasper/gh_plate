@@ -488,7 +488,11 @@ def cmd_issue_timeline(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(timeline))
         return 0
-    print(render_compact(timeline))
+    compact = render_compact(timeline)
+    if compact:
+        print(compact)
+    else:
+        print(f"no lifecycle events for {repo}#{args.issue}")
     return 0
 
 

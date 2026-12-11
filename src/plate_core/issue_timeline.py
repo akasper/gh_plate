@@ -1,29 +1,36 @@
 """Compact issue lifecycle timeline from the local JSONL outbox (#1423 / #1383).
 
-Events are ordered by ``extra.marker_version`` when that field is present
-(marker writes land with #1424); otherwise stable append order from the log,
-with ties broken by ``(event_id, seq)``.
+Ordering keeps JSONL append position for mixed versioned and unversioned events.
+When two events both carry ``extra.marker_version``, they sort by that version
+(with ties on ``event_id`` and ``seq``). Marker writes that populate
+``marker_version`` land with #1424.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import cmp_to_key
+from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
 from .issue_lifecycle_events import _BASE32, iterate_issue_lifecycle_events
+from .release import find_adopter_repo_root
 
 __all__ = [
     "COMPACT_BYTE_BUDGET",
     "build_issue_timeline",
+    "decode_ulid_timestamp_ms",
     "render_compact",
+    "resolve_events_plate_root",
 ]
 
 COMPACT_BYTE_BUDGET = 2048
 _ET = ZoneInfo("America/New_York")
 
 
-def _decode_ulid_ms(ulid: str) -> int | None:
+def decode_ulid_timestamp_ms(ulid: str) -> int | None:
+    """Return the millisecond timestamp embedded in a 26-character ULID."""
     if len(ulid) != 26:
         return None
     bits = 0
@@ -33,8 +40,7 @@ def _decode_ulid_ms(ulid: str) -> int | None:
         except ValueError:
             return None
         bits = (bits << 5) | idx
-    payload = bits >> 2
-    return int(payload >> 80)
+    return int(bits >> 80)
 
 
 def _event_timestamp_ms(record: Mapping[str, Any]) -> int | None:
@@ -56,7 +62,7 @@ def _event_timestamp_ms(record: Mapping[str, Any]) -> int | None:
                     dt = dt.replace(tzinfo=timezone.utc)
                 return int(dt.timestamp() * 1000)
     eid = str(record.get("event_id") or "")
-    return _decode_ulid_ms(eid)
+    return decode_ulid_timestamp_ms(eid)
 
 
 def _format_time_et(record: Mapping[str, Any]) -> str | None:
@@ -67,11 +73,34 @@ def _format_time_et(record: Mapping[str, Any]) -> str | None:
     return dt.strftime("%Y-%m-%d %H:%M ET")
 
 
+def _tolerant_seq(record: Mapping[str, Any]) -> int:
+    raw = record.get("seq")
+    if raw is None:
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _pick_extra(extra: Mapping[str, Any], *keys: str) -> Any:
     for key in keys:
         if key in extra and extra[key] is not None:
             return extra[key]
     return None
+
+
+def _marker_version_from_record(record: Mapping[str, Any]) -> int | None:
+    extra_raw = record.get("extra")
+    if not isinstance(extra_raw, dict):
+        return None
+    mv = extra_raw.get("marker_version")
+    if mv is None:
+        return None
+    try:
+        return int(mv)
+    except (TypeError, ValueError):
+        return None
 
 
 def _normalize_event(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -93,12 +122,7 @@ def _normalize_event(record: Mapping[str, Any]) -> dict[str, Any]:
         if lease_class is None:
             lease_class = lease_blob.get("class")
 
-    marker_version = extra.get("marker_version")
-    if marker_version is not None:
-        try:
-            marker_version = int(marker_version)
-        except (TypeError, ValueError):
-            marker_version = None
+    marker_version = _marker_version_from_record(record)
 
     event: dict[str, Any] = {
         "time": _format_time_et(record),
@@ -114,29 +138,53 @@ def _normalize_event(record: Mapping[str, Any]) -> dict[str, Any]:
         "summary": str(record.get("summary") or ""),
         "links": links,
         "event_id": str(record.get("event_id") or ""),
-        "seq": int(record.get("seq") or 0),
+        "seq": _tolerant_seq(record),
     }
     if marker_version is not None:
         event["marker_version"] = marker_version
     return event
 
 
-def _sort_indexed_events(indexed: list[tuple[int, Mapping[str, Any]]]) -> list[dict[str, Any]]:
-    def sort_key(item: tuple[int, Mapping[str, Any]]) -> tuple[Any, ...]:
-        append_i, rec = item
-        extra = rec.get("extra") if isinstance(rec.get("extra"), dict) else {}
-        mv = extra.get("marker_version") if isinstance(extra, dict) else None
-        eid = str(rec.get("event_id") or "")
-        seq = int(rec.get("seq") or 0)
-        if mv is not None:
-            try:
-                return (0, int(mv), eid, seq)
-            except (TypeError, ValueError):
-                pass
-        return (1, append_i, eid, seq)
+def _compare_indexed_events(
+    left: tuple[int, Mapping[str, Any]],
+    right: tuple[int, Mapping[str, Any]],
+) -> int:
+    append_left, rec_left = left
+    append_right, rec_right = right
+    mv_left = _marker_version_from_record(rec_left)
+    mv_right = _marker_version_from_record(rec_right)
 
-    ordered = sorted(indexed, key=sort_key)
+    if mv_left is not None and mv_right is not None:
+        if mv_left != mv_right:
+            return -1 if mv_left < mv_right else 1
+    else:
+        if append_left != append_right:
+            return -1 if append_left < append_right else 1
+
+    eid_left = str(rec_left.get("event_id") or "")
+    eid_right = str(rec_right.get("event_id") or "")
+    if eid_left != eid_right:
+        return -1 if eid_left < eid_right else 1
+
+    seq_left = _tolerant_seq(rec_left)
+    seq_right = _tolerant_seq(rec_right)
+    if seq_left != seq_right:
+        return -1 if seq_left < seq_right else 1
+    return 0
+
+
+def _sort_indexed_events(indexed: list[tuple[int, Mapping[str, Any]]]) -> list[dict[str, Any]]:
+    ordered = sorted(indexed, key=cmp_to_key(_compare_indexed_events))
     return [_normalize_event(rec) for _, rec in ordered]
+
+
+def resolve_events_plate_root(start: Path | str | None = None) -> Path:
+    """Resolve the repository root that owns ``.agentic/events`` for reads."""
+    base = Path.cwd() if start is None else Path(start)
+    try:
+        return find_adopter_repo_root(base)
+    except RuntimeError:
+        return base.resolve()
 
 
 def build_issue_timeline(
@@ -146,9 +194,10 @@ def build_issue_timeline(
     plate_root: Any = None,
 ) -> dict[str, Any]:
     """Build a structured timeline dict for ``repo`` issue ``issue``."""
-    from pathlib import Path
-
-    root = Path(plate_root) if plate_root is not None else None
+    if plate_root is None:
+        root = resolve_events_plate_root()
+    else:
+        root = Path(plate_root)
     raw = list(iterate_issue_lifecycle_events(repo, int(issue), plate_root=root))
     indexed = list(enumerate(raw))
     events = _sort_indexed_events(indexed)

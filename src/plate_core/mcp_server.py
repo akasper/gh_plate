@@ -20,8 +20,8 @@ from .baseline_catalog import (
 from .bootstrap import run_bootstrap
 from .context_map import get_context_route, list_context_routes
 from .epics import get_epic_status
-from .issue_timeline import build_issue_timeline, render_compact
 from .features import get_features
+from .issue_timeline import build_issue_timeline, render_compact
 from .health import get_health
 from .mcp.tools import InitPlaywrightTool, RecordE2eGifTool, ValidateE2eTestsTool
 from .pr_babysit import (
@@ -342,7 +342,11 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
             issue_raw = args.get("issue")
             if issue_raw is None:
                 raise ValueError("issue is required")
-            timeline = build_issue_timeline(target, int(issue_raw))
+            try:
+                issue_number = int(issue_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("issue must be an integer") from exc
+            timeline = build_issue_timeline(target, issue_number)
             payload = {**timeline, "compact": render_compact(timeline)}
         elif name == "init_playwright":
             payload = InitPlaywrightTool.execute(

@@ -79,6 +79,16 @@ class McpTests(unittest.TestCase):
         self.assertEqual(payload["result"]["serverInfo"]["version"], __version__)
 
     @patch("plate_core.mcp_server._write")
+    def test_tools_call_plate_issue_timeline_rejects_bad_issue(self, mock_write):
+        _handle_tools_call(
+            40,
+            {"name": "plate_issue_timeline", "arguments": {"repo": "o/r", "issue": "nope"}},
+        )
+        result = mock_write.call_args[0][0]["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("issue must be an integer", result["content"][0]["text"])
+
+    @patch("plate_core.mcp_server._write")
     @patch("plate_core.mcp_server.get_epic_status")
     def test_tools_call_plate_epic_status(self, mock_get_epic_status, mock_write):
         mock_get_epic_status.return_value = EpicStatusReport(
