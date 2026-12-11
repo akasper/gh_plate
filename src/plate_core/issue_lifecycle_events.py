@@ -26,6 +26,7 @@ __all__ = [
     "append_issue_lifecycle_event",
     "iterate_issue_lifecycle_events",
     "mint_ulid",
+    "resolve_events_plate_root",
     "scrub_issue_lifecycle_payload",
 ]
 
@@ -110,8 +111,19 @@ def _repo_slug(repo: str) -> str:
     return f"{owner}-{name}"
 
 
+def resolve_events_plate_root(start: Path | str | None = None) -> Path:
+    """Resolve the repository root that owns ``.agentic/events``."""
+    from .release import find_adopter_repo_root
+
+    base = Path.cwd() if start is None else Path(start)
+    try:
+        return find_adopter_repo_root(base)
+    except RuntimeError:
+        return base.resolve()
+
+
 def _events_root(plate_root: Path | None) -> Path:
-    root = Path.cwd() if plate_root is None else Path(plate_root)
+    root = resolve_events_plate_root() if plate_root is None else Path(plate_root)
     return root / ".agentic" / "events"
 
 

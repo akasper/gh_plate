@@ -1,21 +1,22 @@
 """Compact issue lifecycle timeline from the local JSONL outbox (#1423 / #1383).
 
-Ordering keeps JSONL append position for mixed versioned and unversioned events.
-When two events both carry ``extra.marker_version``, they sort by that version
-(with ties on ``event_id`` and ``seq``). Marker writes that populate
-``marker_version`` land with #1424.
+Unversioned events stay at their JSONL append indices. Versioned events
+(``extra.marker_version``, from #1424) occupy the same index slots but are
+reordered among themselves by ``(marker_version, event_id, seq)``.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from functools import cmp_to_key
 from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
-from .issue_lifecycle_events import _BASE32, iterate_issue_lifecycle_events
-from .release import find_adopter_repo_root
+from .issue_lifecycle_events import (
+    _BASE32,
+    iterate_issue_lifecycle_events,
+    resolve_events_plate_root,
+)
 
 __all__ = [
     "COMPACT_BYTE_BUDGET",
@@ -145,46 +146,26 @@ def _normalize_event(record: Mapping[str, Any]) -> dict[str, Any]:
     return event
 
 
-def _compare_indexed_events(
-    left: tuple[int, Mapping[str, Any]],
-    right: tuple[int, Mapping[str, Any]],
-) -> int:
-    append_left, rec_left = left
-    append_right, rec_right = right
-    mv_left = _marker_version_from_record(rec_left)
-    mv_right = _marker_version_from_record(rec_right)
-
-    if mv_left is not None and mv_right is not None:
-        if mv_left != mv_right:
-            return -1 if mv_left < mv_right else 1
-    else:
-        if append_left != append_right:
-            return -1 if append_left < append_right else 1
-
-    eid_left = str(rec_left.get("event_id") or "")
-    eid_right = str(rec_right.get("event_id") or "")
-    if eid_left != eid_right:
-        return -1 if eid_left < eid_right else 1
-
-    seq_left = _tolerant_seq(rec_left)
-    seq_right = _tolerant_seq(rec_right)
-    if seq_left != seq_right:
-        return -1 if seq_left < seq_right else 1
-    return 0
+def _versioned_sort_key(item: tuple[int, Mapping[str, Any]]) -> tuple[Any, ...]:
+    _append_i, rec = item
+    mv = _marker_version_from_record(rec)
+    if mv is None:
+        raise ValueError("expected versioned record")
+    return (mv, str(rec.get("event_id") or ""), _tolerant_seq(rec))
 
 
 def _sort_indexed_events(indexed: list[tuple[int, Mapping[str, Any]]]) -> list[dict[str, Any]]:
-    ordered = sorted(indexed, key=cmp_to_key(_compare_indexed_events))
-    return [_normalize_event(rec) for _, rec in ordered]
-
-
-def resolve_events_plate_root(start: Path | str | None = None) -> Path:
-    """Resolve the repository root that owns ``.agentic/events`` for reads."""
-    base = Path.cwd() if start is None else Path(start)
-    try:
-        return find_adopter_repo_root(base)
-    except RuntimeError:
-        return base.resolve()
+    versioned_slots = [
+        i for i, (_, rec) in enumerate(indexed) if _marker_version_from_record(rec) is not None
+    ]
+    versioned_sorted = sorted(
+        (indexed[i] for i in versioned_slots),
+        key=_versioned_sort_key,
+    )
+    reordered = list(indexed)
+    for slot, item in zip(versioned_slots, versioned_sorted):
+        reordered[slot] = item
+    return [_normalize_event(rec) for _, rec in reordered]
 
 
 def build_issue_timeline(

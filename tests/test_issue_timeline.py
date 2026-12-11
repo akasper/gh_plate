@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import random
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -101,6 +103,91 @@ class IssueTimelineTests(unittest.TestCase):
             versions = [e["marker_version"] for e in timeline["events"]]
             self.assertEqual(versions, [1, 2, 3])
 
+    def test_timeline_interleaved_versioned_slots_regression(self):
+        repo = "o/r"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steps: list[tuple[str, dict[str, int] | None, str | None]] = [
+                ("v3", {"marker_version": 3}, "t3"),
+                ("plain", None, None),
+                ("v2", {"marker_version": 2}, "t2"),
+                ("v1", {"marker_version": 1}, "t1"),
+            ]
+            for summary, extra, transition_id in steps:
+                kwargs: dict = {
+                    "repo": repo,
+                    "issue_number": 10,
+                    "event_type": "state_transition",
+                    "summary": summary,
+                    "plate_root": root,
+                }
+                if extra is not None:
+                    kwargs["extra"] = extra
+                if transition_id is not None:
+                    kwargs["transition_id"] = transition_id
+                append_issue_lifecycle_event(**kwargs)
+            timeline = build_issue_timeline(repo, 10, plate_root=root)
+            self.assertEqual(
+                [e["summary"] for e in timeline["events"]],
+                ["v1", "plain", "v2", "v3"],
+            )
+
+    def test_timeline_ordering_property_random_logs(self):
+        repo = "o/r"
+        random.seed(1423)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for trial in range(120):
+                issue = 10_000 + trial
+                spec: list[tuple[str, int | None]] = []
+                count = random.randint(3, 100)
+                for i in range(count):
+                    marker_version: int | None
+                    if random.random() < 0.5:
+                        marker_version = random.randint(1, 40)
+                    else:
+                        marker_version = None
+                    summary = f"case{trial}-evt{i}"
+                    spec.append((summary, marker_version))
+                    if marker_version is None:
+                        append_issue_lifecycle_event(
+                            repo,
+                            issue,
+                            event_type="pm_decision",
+                            summary=summary,
+                            plate_root=root,
+                        )
+                    else:
+                        append_issue_lifecycle_event(
+                            repo,
+                            issue,
+                            event_type="state_transition",
+                            summary=summary,
+                            plate_root=root,
+                            extra={"marker_version": marker_version},
+                            transition_id=f"prop-{trial}-{i}",
+                        )
+                events = build_issue_timeline(repo, issue, plate_root=root)["events"]
+                self.assertEqual(len(events), count)
+                plain_slots = [i for i, (_, mv) in enumerate(spec) if mv is None]
+                versioned_slots = [i for i, (_, mv) in enumerate(spec) if mv is not None]
+                for slot in plain_slots:
+                    self.assertEqual(events[slot]["summary"], spec[slot][0])
+                out_versioned = [
+                    (events[i]["marker_version"], events[i]["summary"]) for i in versioned_slots
+                ]
+                in_versioned = [(spec[i][1], spec[i][0]) for i in versioned_slots]
+                self.assertEqual(sorted(out_versioned), sorted(in_versioned))
+                versioned_keys = [
+                    (
+                        events[i]["marker_version"],
+                        events[i]["event_id"],
+                        events[i]["seq"],
+                    )
+                    for i in versioned_slots
+                ]
+                self.assertEqual(versioned_keys, sorted(versioned_keys))
+
     def test_timeline_mixed_versioned_and_unversioned_keeps_append_order(self):
         repo = "o/r"
         with TemporaryDirectory() as tmp:
@@ -148,20 +235,15 @@ class IssueTimelineTests(unittest.TestCase):
             root = Path(tmp)
             sub = root / "src" / "nested"
             sub.mkdir(parents=True)
-            (root / ".git").mkdir()
-            append_issue_lifecycle_event(
-                repo,
-                3,
-                event_type="error",
-                summary="seen-from-subdir",
-                plate_root=root,
-            )
-            with mock.patch(
-                "plate_core.issue_timeline.resolve_events_plate_root",
-                return_value=root,
-            ):
-                with mock.patch("pathlib.Path.cwd", return_value=sub):
-                    timeline = build_issue_timeline(repo, 3)
+            subprocess.run(["git", "init"], cwd=root, capture_output=True, check=True)
+            with mock.patch("pathlib.Path.cwd", return_value=sub):
+                append_issue_lifecycle_event(
+                    repo,
+                    3,
+                    event_type="error",
+                    summary="seen-from-subdir",
+                )
+                timeline = build_issue_timeline(repo, 3)
             self.assertEqual(timeline["count"], 1)
             self.assertEqual(timeline["events"][0]["summary"], "seen-from-subdir")
 
