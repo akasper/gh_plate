@@ -1785,12 +1785,22 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
             if ext is not None:
                 try:
                     ext = int(ext)
-                except (TypeError, ValueError):
-                    ext = None
-            payload = renew_op_run_lease(
-                str(args.get("run_id") or args.get("id") or ""),
-                extend_sec=ext,
-            )
+                except (TypeError, ValueError, OverflowError):
+                    payload = {
+                        "ok": False,
+                        "error": "extend_sec must be an integer",
+                        "extend_sec": ext,
+                    }
+                else:
+                    payload = renew_op_run_lease(
+                        str(args.get("run_id") or args.get("id") or ""),
+                        extend_sec=ext,
+                    )
+            else:
+                payload = renew_op_run_lease(
+                    str(args.get("run_id") or args.get("id") or ""),
+                    extend_sec=None,
+                )
         elif name == "plate_scheduled_ops_feed":
             payload = {
                 "items": ops_feed_items(

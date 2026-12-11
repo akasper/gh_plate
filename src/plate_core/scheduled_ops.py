@@ -66,6 +66,11 @@ _OP_LEASE_BASE_SEC: dict[str, int] = {
     "critical": 10800,
 }
 DEFAULT_LEASE_SEC = 7200
+# Maximum single renew extension (7 days). Default renew uses per-op lease window.
+MAX_RENEW_EXTEND_SEC = 7 * 24 * 3600
+
+_LATE_COMPLETION_NOTE_PREFIX = "late completion (status="
+
 
 # Canonical op catalog (also mirrored as procedure JSON files)
 OPS_CATALOG: list[dict[str, Any]] = [
@@ -301,7 +306,7 @@ def _effective_status(status: str | None) -> str:
     return str(status or "blocked")
 
 
-def _normalize_legacy_run(run: dict[str, Any]) -> None:
+def _normalize_legacy_run(run: dict[str, Any], *, now: datetime) -> None:
     if run.get("status") == "planned":
         run["status"] = "blocked"
     if _effective_status(run.get("status")) != "running":
@@ -314,12 +319,56 @@ def _normalize_legacy_run(run: dict[str, Any]) -> None:
     if anchor_dt is None:
         run["lease_until"] = datetime.fromtimestamp(0, timezone.utc).isoformat()
         run.setdefault("notes", []).append(
-            "legacy running row without lease_until or timestamp; treated as expired"
+            "legacy running row without lease_until; anchor timestamp unparsable; "
+            "treated as expired"
         )
         return
+    anchor_dt = min(anchor_dt, now)
     run["lease_until"] = (
         anchor_dt + timedelta(seconds=_lease_seconds_for_op(op_id))
     ).isoformat()
+
+
+def _run_lease_reaped(run: dict[str, Any]) -> bool:
+    meta = run.get("metadata")
+    return isinstance(meta, dict) and bool(meta.get("lease_reaped"))
+
+
+def _mark_lease_reaped(run: dict[str, Any], *, completed_at: str, lease_raw: str) -> None:
+    meta = dict(run.get("metadata") or {})
+    meta["lease_reaped"] = True
+    meta["lease_reaped_at"] = completed_at
+    run["metadata"] = meta
+    note = f"lease expired at {lease_raw}"
+    notes = run.setdefault("notes", [])
+    if note not in notes:
+        notes.append(note)
+
+
+def _validate_extend_sec(extend_sec: Any) -> dict[str, Any] | None:
+    if extend_sec is None:
+        return None
+    try:
+        if isinstance(extend_sec, bool):
+            raise TypeError("bool is not a valid extend_sec")
+        value = int(extend_sec)
+    except (TypeError, ValueError, OverflowError):
+        return {
+            "ok": False,
+            "error": "extend_sec must be an integer",
+            "extend_sec": extend_sec,
+        }
+    if value < 1 or value > MAX_RENEW_EXTEND_SEC:
+        return {
+            "ok": False,
+            "error": (
+                f"extend_sec must be between 1 and {MAX_RENEW_EXTEND_SEC} "
+                f"({MAX_RENEW_EXTEND_SEC // 86400} days)"
+            ),
+            "extend_sec": value,
+            "max_extend_sec": MAX_RENEW_EXTEND_SEC,
+        }
+    return None
 
 
 def _lease_seconds_for_op(op_id: str) -> int:
@@ -329,13 +378,19 @@ def _lease_seconds_for_op(op_id: str) -> int:
     return max(300, int(base) * 2)
 
 
-def _transition_run(run: dict[str, Any], event: str, ts: str) -> str:
+def _transition_run(
+    run: dict[str, Any],
+    event: str,
+    ts: str,
+    *,
+    completed_at: str | None = None,
+) -> str:
     cur = _effective_status(run.get("status"))
     new = RUN_MACHINE.next(cur, event)
     run["status"] = new
     run["updated_at"] = ts
     if new in RUN_MACHINE.terminal:
-        run["completed_at"] = ts
+        run["completed_at"] = completed_at or ts
     return new
 
 
@@ -355,12 +410,19 @@ def _reap_runs(data: dict[str, Any], now: datetime) -> bool:
             run.setdefault("notes", []).append(
                 "lease_until unparsable; treated as expired"
             )
-            _transition_run(run, "lease_expired", ts)
+            _transition_run(run, "lease_expired", ts, completed_at=ts)
+            _mark_lease_reaped(run, completed_at=ts, lease_raw=str(lease))
             _update_last_run_if_eligible(data, run)
             changed = True
             continue
         if end < now:
-            _transition_run(run, "lease_expired", ts)
+            completed_at = min(now, end).isoformat()
+            _transition_run(
+                run, "lease_expired", ts, completed_at=completed_at
+            )
+            _mark_lease_reaped(
+                run, completed_at=completed_at, lease_raw=str(lease)
+            )
             _update_last_run_if_eligible(data, run)
             changed = True
     return changed
@@ -373,7 +435,7 @@ def _prepare_store(data: dict[str, Any]) -> bool:
         if not isinstance(run, dict):
             continue
         before = (run.get("status"), run.get("lease_until"), len(run.get("notes") or []))
-        _normalize_legacy_run(run)
+        _normalize_legacy_run(run, now=datetime.now(timezone.utc))
         after = (run.get("status"), run.get("lease_until"), len(run.get("notes") or []))
         if before != after:
             changed = True
@@ -1214,12 +1276,35 @@ def complete_op_run(
             if cur == status:
                 result.update({"ok": True, "already": True, "run": dict(found)})
                 return
-            if cur == "failed" and status in _COMPLETE_STATUS_EVENTS:
-                late = (
-                    note
-                    or f"late completion requested status={status!r} after lease expired"
-                )
-                found.setdefault("notes", []).append(late)
+            if (
+                cur == "failed"
+                and status in _COMPLETE_STATUS_EVENTS
+                and _run_lease_reaped(found)
+            ):
+                notes = found.setdefault("notes", [])
+                if any(
+                    str(n).startswith(_LATE_COMPLETION_NOTE_PREFIX) for n in notes
+                ):
+                    result.update(
+                        {
+                            "ok": False,
+                            "error": "lease expired; run already failed",
+                            "lease_expired": True,
+                            "late_completion_recorded": True,
+                            "already_recorded": True,
+                            "run": dict(found),
+                            "requested_status": status,
+                        }
+                    )
+                    return
+                if note:
+                    late = f"{_LATE_COMPLETION_NOTE_PREFIX}{status!r}): {note}"
+                else:
+                    late = (
+                        f"{_LATE_COMPLETION_NOTE_PREFIX}{status!r}): "
+                        "completion arrived after lease expired"
+                    )
+                notes.append(late)
                 result.update(
                     {
                         "ok": False,
@@ -1267,6 +1352,10 @@ def renew_op_run_lease(
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Extend lease_until for a live run while its lease is still active (#1377)."""
+    extend_err = _validate_extend_sec(extend_sec)
+    if extend_err is not None:
+        return extend_err
+
     result: dict[str, Any] = {"ok": False}
 
     def _renew(data: dict[str, Any]) -> None:
@@ -1279,15 +1368,27 @@ def renew_op_run_lease(
             result.update({"error": f"run not found: {run_id}"})
             return
         if _effective_status(found.get("status")) != "running":
-            result.update(
-                {
-                    "error": f"renew only allowed for running runs (status={found.get('status')!r})",
-                    "run": dict(found),
-                }
-            )
+            payload: dict[str, Any] = {
+                "error": (
+                    f"renew only allowed for running runs "
+                    f"(status={found.get('status')!r})"
+                ),
+                "run": dict(found),
+            }
+            if _effective_status(found.get("status")) == "failed" and _run_lease_reaped(
+                found
+            ):
+                payload.update(
+                    {
+                        "error": "lease expired; renew after failed transition is not allowed",
+                        "lease_expired": True,
+                    }
+                )
+            result.update(payload)
             return
         now = datetime.now(timezone.utc)
-        if not _lease_is_active(found, now):
+        current_end = _lease_end(found)
+        if current_end is None or current_end <= now:
             result.update(
                 {
                     "error": "lease expired; renew after failed transition is not allowed",
@@ -1302,9 +1403,21 @@ def renew_op_run_lease(
             if extend_sec is not None
             else _lease_seconds_for_op(op_id)
         )
-        if extend < 60:
-            extend = 60
-        new_until = (now + timedelta(seconds=extend)).isoformat()
+        try:
+            candidate_end = now + timedelta(seconds=extend)
+        except OverflowError:
+            result.update(
+                {
+                    "error": (
+                        f"extend_sec must be between 1 and {MAX_RENEW_EXTEND_SEC}"
+                    ),
+                    "extend_sec": extend,
+                    "max_extend_sec": MAX_RENEW_EXTEND_SEC,
+                }
+            )
+            return
+        new_end = max(current_end, candidate_end)
+        new_until = new_end.isoformat()
         found["lease_until"] = new_until
         found["updated_at"] = _now()
         found.setdefault("notes", []).append(f"lease renewed until {new_until}")

@@ -2908,8 +2908,17 @@ def cmd_scheduled_ops(args: argparse.Namespace) -> int:
         if extend is not None:
             try:
                 extend = int(extend)
-            except (TypeError, ValueError):
-                extend = None
+            except (TypeError, ValueError, OverflowError):
+                payload = {
+                    "ok": False,
+                    "error": "extend_sec must be an integer",
+                    "extend_sec": extend,
+                }
+                if args.json:
+                    print(json.dumps(payload))
+                    return 1
+                print(payload["error"])
+                return 1
         out = renew_op_run_lease(
             str(args.renew),
             extend_sec=extend,
