@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -163,6 +164,46 @@ class TestPmAssignmentHelpers1371(unittest.TestCase):
         self.assertEqual(asg["status"], "blocked")
         self.assertEqual(asg["packet"]["block_reason"], "unknown_status")
 
+    def test_quarantined_row_persists_across_two_loads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pm_dir = Path(tmp) / "pm"
+            pm_dir.mkdir(parents=True)
+            row = {
+                "assignment_id": "asg-quarantine-reload",
+                "status": "flyaway",
+                "rationale": "blocked: risk_tolerance=off",
+                "packet": {},
+            }
+            (pm_dir / "queue.json").write_text(
+                json.dumps({"assignments": [row]}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            pm1 = ProjectManager(repo=None, state_dir=pm_dir)
+            first = pm1._assignments[0]
+            self.assertEqual(first["status"], "blocked")
+            self.assertEqual(first["packet"]["block_reason"], "unknown_status")
+            pm2 = ProjectManager(repo=None, state_dir=pm_dir)
+            second = pm2._assignments[0]
+            self.assertEqual(second["status"], "blocked")
+            self.assertEqual(second["packet"]["block_reason"], "unknown_status")
+            self.assertIsNotNone(second["packet"].get("status_quarantine"))
+
+    def test_normalize_status_case_on_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pm_dir = Path(tmp) / "pm"
+            pm_dir.mkdir(parents=True)
+            row = {
+                "assignment_id": "asg-done-case",
+                "status": "Done",
+                "packet": {},
+            }
+            (pm_dir / "queue.json").write_text(
+                json.dumps({"assignments": [row]}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            pm = ProjectManager(repo=None, state_dir=pm_dir)
+            self.assertEqual(pm._assignments[0]["status"], "done")
+
     def test_normalize_rejects_unknown(self):
         with self.assertRaises(IllegalTransition):
             normalize_pm_assignment_status("nope")
@@ -215,7 +256,38 @@ class TestPmTickBlockedComplete1371(unittest.TestCase):
             self.assertTrue(ticks[0]["ok"])
             self.assertEqual(pm._assignments[0]["status"], "done")
 
-    def test_illegal_tick_transition_does_not_consume_limit_slot(self):
+    def test_tick_limit_caps_loop_tick_calls(self):
+        tick_calls: list[str] = []
+
+        def fake_tick(run_id, **kwargs):
+            tick_calls.append(str(run_id))
+            return {"ok": False, "run": {}, "error": "forced test failure"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pm = ProjectManager(
+                repo=None,
+                state_dir=Path(tmp),
+                dispatch_fleet=False,
+                dispatch_loops=False,
+            )
+            pm._assignments = [
+                {
+                    "assignment_id": f"asg-{i}",
+                    "status": "delegated",
+                    "loop_run_id": f"run-{i}",
+                    "loop_kind": "bug",
+                    "packet": {},
+                }
+                for i in range(25)
+            ]
+            with patch("plate_core.bug_loop.run_bug_loop_tick", side_effect=fake_tick):
+                ticks = pm.tick_delegated_loops(
+                    dry_run=False, complete_when_done=True, limit=3
+                )
+            self.assertEqual(len(tick_calls), 3)
+            self.assertEqual(len(ticks), 3)
+
+    def test_tick_limit_counts_illegal_complete_as_attempt(self):
         from plate_core.bug_loop import start_bug_loop, update_bug_loop
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -271,9 +343,6 @@ class TestPmTickBlockedComplete1371(unittest.TestCase):
                 ticks = pm.tick_delegated_loops(
                     dry_run=False, complete_when_done=True, limit=1
                 )
-            self.assertEqual(len(ticks), 2)
+            self.assertEqual(len(ticks), 1)
             self.assertTrue(ticks[0].get("illegal_transition"))
-            self.assertEqual(ticks[0]["assignment_id"], "asg-blocked-fail")
-            self.assertTrue(ticks[1].get("completed_assignment"))
-            self.assertEqual(ticks[1]["assignment_id"], "asg-blocked-ok")
-            self.assertEqual(pm._assignments[1]["status"], "done")
+            self.assertEqual(pm._assignments[1]["status"], "blocked")

@@ -342,6 +342,30 @@ def classify_work_type(item: dict[str, Any]) -> str:
     return "implement"
 
 
+def pm_assignment_was_quarantined_on_load(asg: dict[str, Any]) -> bool:
+    """True when load-time quarantine marked this row (#1371)."""
+    pkt = asg.get("packet") or {}
+    if not isinstance(pkt, dict):
+        return False
+    return pkt.get("status_quarantine") is not None or pkt.get("block_reason") == "unknown_status"
+
+
+def normalize_pm_assignment_row_on_load(asg: dict[str, Any]) -> bool:
+    """Lowercase known statuses read from disk; returns True when mutated."""
+    if not isinstance(asg, dict):
+        return False
+    raw = str(asg.get("status") or "")
+    try:
+        norm = normalize_pm_assignment_status(raw)
+    except IllegalTransition:
+        return False
+    if norm == raw:
+        return False
+    asg["status"] = norm
+    asg["updated_at"] = _now()
+    return True
+
+
 def migrate_legacy_risk_off_blocked_assignment(asg: dict[str, Any]) -> bool:
     """Rewrite pre-#890 ``blocked: risk_tolerance=off`` rows to proposed (in-place).
 
@@ -350,6 +374,8 @@ def migrate_legacy_risk_off_blocked_assignment(asg: dict[str, Any]) -> bool:
     Returns True when the assignment was migrated.
     """
     if not isinstance(asg, dict):
+        return False
+    if pm_assignment_was_quarantined_on_load(asg):
         return False
     if str(asg.get("status") or "") != "blocked":
         return False
@@ -935,6 +961,8 @@ class ProjectManager:
         # Heal pre-#890 queue rows blocked solely for risk=off → proposed (#889/#660)
         changed = False
         for r in out:
+            if normalize_pm_assignment_row_on_load(r):
+                changed = True
             if migrate_legacy_risk_off_blocked_assignment(r):
                 changed = True
             if quarantine_unknown_pm_assignment_status(r):
@@ -957,6 +985,8 @@ class ProjectManager:
         def _empty_queue() -> dict[str, Any]:
             return {"updated_at": _now(), "assignments": []}
 
+        # ``queue.json.lock`` is exclusive and not re-entrant: do not call _save_queue
+        # (or other locked_json users on this path) from inside another locked_json hold.
         with locked_json(path, missing_factory=_empty_queue) as data:
             data["updated_at"] = _now()
             data["assignments"] = self._assignments
@@ -1461,6 +1491,8 @@ class ProjectManager:
             if not rid or kind not in ("feature", "bug", "artifact"):
                 continue
 
+            n += 1  # limit caps tick attempts (errors and illegal transitions count too)
+
             # #632 artifact proposals: sync decide status; complete on terminal outcomes
             if kind == "artifact":
                 try:
@@ -1527,7 +1559,6 @@ class ProjectManager:
                 else:
                     asg["updated_at"] = _now()
                     changed = True
-                n += 1
                 results.append(
                     {
                         "assignment_id": asg.get("assignment_id"),
@@ -1637,7 +1668,6 @@ class ProjectManager:
             }
             if tick.get("error"):
                 row["error"] = tick.get("error")
-            n += 1
             results.append(row)
 
         if changed:
