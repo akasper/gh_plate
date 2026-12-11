@@ -123,6 +123,7 @@ from .monitoring import (
     run_market_monitor_procedure,
 )
 from .stubs import (
+    abandon_stub_create,
     author_and_create,
     author_stub,
     create_stub_issue,
@@ -1225,6 +1226,10 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
                 issue_type=args.get("issue_type") or args.get("type"),
                 note=args.get("note"),
                 mark_ready=bool(args.get("mark_ready") or args.get("ready") or False),
+            )
+        elif name == "plate_stub_abandon":
+            payload = abandon_stub_create(
+                str(args.get("draft_id") or args.get("id") or ""),
             )
         elif name == "plate_stub_create":
             br = args.get("budget_remaining")
@@ -3912,6 +3917,18 @@ def run() -> None:
                                         "issue_type": {"type": "string"},
                                         "note": {"type": "string"},
                                         "mark_ready": {"type": "boolean"},
+                                    },
+                                    "required": ["draft_id"],
+                                },
+                            },
+                            {
+                                "name": "plate_stub_abandon",
+                                "description": "Abandon pending_create stub draft and return to pre-create status (#1395).",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "draft_id": {"type": "string"},
+                                        "id": {"type": "string"},
                                     },
                                     "required": ["draft_id"],
                                 },

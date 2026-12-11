@@ -174,6 +174,7 @@ from .monitoring import (
     run_market_monitor_procedure,
 )
 from .stubs import (
+    abandon_stub_create,
     author_and_create,
     author_stub,
     create_stub_issue,
@@ -3667,6 +3668,14 @@ def cmd_stub(args: argparse.Namespace) -> int:
             print(f"{d.get('id')} [{d.get('status')}] {d.get('issue_type')}: {d.get('title')}")
         return 0
 
+    if getattr(args, "abandon", None):
+        out = abandon_stub_create(str(args.abandon))
+        if args.json:
+            print(json.dumps(out))
+            return 0 if out.get("ok") else 1
+        print(f"ok={out.get('ok')} status={out.get('status')}")
+        return 0 if out.get("ok") else 1
+
     if getattr(args, "refine", None):
         ac = []
         raw_ac = getattr(args, "add_acceptance", None) or ""
@@ -6348,6 +6357,11 @@ def build_parser() -> argparse.ArgumentParser:
     stub.add_argument("--note", default="")
     stub.add_argument("--ready", action="store_true", help="With --refine: mark ready-to-work")
     stub.add_argument("--create", metavar="DRAFT_ID", help="Create GitHub issue from draft")
+    stub.add_argument(
+        "--abandon",
+        metavar="DRAFT_ID",
+        help="Abandon pending_create and return draft to pre-create status (#1395)",
+    )
     stub.add_argument("--apply", action="store_true", help="Actually create (default dry for --create; with --intent creates on GH)")
     stub.add_argument("--dry-create", dest="dry_create", action="store_true", help="After author, dry-run create payload")
     stub.add_argument("--feed", action="store_true")

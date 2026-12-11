@@ -14,6 +14,8 @@ from plate_core.state_store import IllegalTransition, locked_json
 from plate_core.stubs import (
     STUB_DRAFT_MACHINE,
     STUB_DRAFT_STATUS_DOC,
+    _CREATE_AMBIGUOUS_META,
+    _RESUME_LIST_CAP_ERROR,
     _empty_store,
     _issue_body_matches_draft,
     _list_issue_for_draft_resume,
@@ -523,9 +525,140 @@ class TestStubDraftStateMachine(unittest.TestCase):
             row = next(d for d in data["drafts"] if d["id"] == did)
             row["status"] = "pending_create"
             row.setdefault("metadata", {})["pending_create_from"] = "draft"
+            row["metadata"]["pending_create_at"] = row.get("updated_at")
         out = abandon_stub_create(did, base_dir=self.base)
         self.assertTrue(out.get("ok"))
-        self.assertEqual(list_stubs(status="draft", base_dir=self.base)[0]["status"], "draft")
+        row = list_stubs(status="draft", base_dir=self.base)[0]
+        self.assertEqual(row["status"], "draft")
+        self.assertNotIn("pending_create_at", row.get("metadata") or {})
+
+    def test_list_page_cap_skips_post(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        path = _store_path(self.base)
+        with locked_json(path, missing_factory=_empty_store) as data:
+            row = next(d for d in data["drafts"] if d["id"] == did)
+            row["status"] = "pending_create"
+            row.setdefault("metadata", {})["pending_create_at"] = row.get("updated_at")
+
+        def _fake_page(url, method="GET", fields=None, retries=3):
+            if method == "POST":
+                raise AssertionError("POST must not run when list cap hit")
+            if "/issues?" not in url:
+                return {}
+            return [{"number": n, "title": "noise"} for n in range(100)]
+
+        mock = MagicMock()
+        mock.api.side_effect = _fake_page
+        out = create_stub_issue(
+            did,
+            dry_run=False,
+            client=mock,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        self.assertFalse(out.get("ok"))
+        self.assertTrue(out.get("list_capped"))
+        self.assertIn(_RESUME_LIST_CAP_ERROR, out.get("error") or "")
+
+    def test_ambiguous_flag_prevents_later_rollback(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        path = _store_path(self.base)
+        with locked_json(path, missing_factory=_empty_store) as data:
+            row = next(d for d in data["drafts"] if d["id"] == did)
+            row["status"] = "pending_create"
+            row.setdefault("metadata", {})[_CREATE_AMBIGUOUS_META] = True
+        mock = MagicMock()
+
+        def _api(url, method="GET", fields=None, retries=3):
+            if "/issues?" in url:
+                return []
+            if method == "POST":
+                raise GhApiError("HTTP 422 Validation Failed")
+            return {}
+
+        mock.api.side_effect = _api
+        out = create_stub_issue(
+            did,
+            dry_run=False,
+            client=mock,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        self.assertFalse(out.get("ok"))
+        self.assertEqual(
+            list_stubs(status="pending_create", base_dir=self.base)[0]["status"],
+            "pending_create",
+        )
+
+    def test_context_deadline_is_ambiguous_not_abandon(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        mock = MagicMock()
+
+        def _api(url, method="GET", fields=None, retries=3):
+            if "/issues?" in url:
+                return []
+            if method == "POST":
+                raise GhApiError("context deadline exceeded")
+            return {}
+
+        mock.api.side_effect = _api
+        out = create_stub_issue(
+            did,
+            dry_run=False,
+            client=mock,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        self.assertFalse(out.get("ok"))
+        self.assertFalse(out.get("abandoned"))
+        self.assertEqual(
+            list_stubs(status="pending_create", base_dir=self.base)[0]["status"],
+            "pending_create",
+        )
+
+    def test_list_failure_releases_lease(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        path = _store_path(self.base)
+        with locked_json(path, missing_factory=_empty_store) as data:
+            row = next(d for d in data["drafts"] if d["id"] == did)
+            row["status"] = "pending_create"
+        mock = MagicMock()
+        mock.api.side_effect = RuntimeError("list boom")
+        create_stub_issue(
+            did,
+            dry_run=False,
+            client=mock,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        row = list_stubs(status="all", base_dir=self.base)[0]
+        self.assertNotIn("pending_create_owner", row.get("metadata") or {})
+
+    def test_list_skips_pull_requests(self):
+        did = "stub-prskip01"
+        marker = render_stub_marker({"id": did, "status": "stub"})
+        mock = MagicMock()
+        mock.api.return_value = [
+            {"number": 1, "pull_request": {"url": "http://example/pr/1"}},
+            {
+                "number": 2,
+                "body": marker,
+                "html_url": "https://example.com/2",
+            },
+        ]
+        found, err = _list_issue_for_draft_resume(
+            mock, "akasper/plate", did, "2026-01-01T00:00:00+00:00"
+        )
+        self.assertIsNone(err)
+        self.assertEqual(found.get("number"), 2)
 
     def test_permanent_non_http_error_abandons(self):
         r = author_stub("x", base_dir=self.base, use_live_budget=False)
