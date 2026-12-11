@@ -6,8 +6,9 @@ import json
 import random
 import re
 import time
-from dataclasses import dataclass
-
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from .procutil import run_hidden
 
 
@@ -72,6 +73,10 @@ class GhClient:
     in errors. Supports partial resilience for autonomous tools (babysit, health, etc.).
     """
 
+    runner: Callable[..., subprocess.CompletedProcess[str]] = field(
+        default_factory=lambda: run_hidden
+    )
+
     def api(
         self,
         endpoint: str,
@@ -79,6 +84,7 @@ class GhClient:
         fields: dict | None = None,
         retries: int = 3,
         base_backoff: float = 0.5,
+        timeout: float | None = None,
     ) -> object:
         """Execute gh api call with resilience.
 
@@ -120,7 +126,14 @@ class GhClient:
             }
             if json_input is not None:
                 run_kwargs["input"] = json_input
-            proc = run_hidden(cmd, **run_kwargs)
+            if timeout is not None:
+                run_kwargs["timeout"] = timeout
+            try:
+                proc = self.runner(cmd, **run_kwargs)
+            except subprocess.TimeoutExpired as exc:
+                raise GhApiError(
+                    f"gh api timed out after {timeout}s"
+                ) from exc
             if proc.returncode == 0:
                 out = proc.stdout.strip()
                 return json.loads(out) if out else {}

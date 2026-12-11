@@ -28,6 +28,21 @@ class McpTests(unittest.TestCase):
         reset_mcp_tool_profile_session()
 
     @patch("plate_core.mcp_server._write")
+    @patch("plate_core.mcp_server.abandon_stub_create")
+    def test_tools_call_plate_stub_abandon(self, mock_abandon, mock_write):
+        mock_abandon.return_value = {"ok": True, "status": "draft"}
+        _handle_tools_call(
+            42,
+            {
+                "name": "plate_stub_abandon",
+                "arguments": {"draft_id": "stub-test01"},
+            },
+        )
+        mock_abandon.assert_called_once_with("stub-test01", force=False)
+        payload = json.loads(mock_write.call_args[0][0]["result"]["content"][0]["text"])
+        self.assertTrue(payload["ok"])
+
+    @patch("plate_core.mcp_server._write")
     @patch("plate_core.mcp_server.get_health")
     def test_tools_call_plate_health(self, mock_get_health, mock_write):
         mock_get_health.return_value = HealthReport(
