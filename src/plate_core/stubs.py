@@ -22,9 +22,11 @@ from urllib.parse import quote_plus
 from .github_client import GhClient
 from .health import resolve_repo
 from .state_store import (
+    CorruptStateError,
     IllegalTransition,
     Machine,
     assert_terminal_states_have_no_outgoing,
+    load_strict,
     locked_json,
 )
 
@@ -43,11 +45,17 @@ STUB_DRAFT_MACHINE = Machine(
     table=(
         ("draft", "refine", "refining"),
         ("refining", "refine", "refining"),
+        ("ready", "refine", "refining"),
         ("draft", "mark_ready", "ready"),
         ("refining", "mark_ready", "ready"),
+        ("ready", "mark_ready", "ready"),
         ("draft", "begin_create", "pending_create"),
         ("ready", "begin_create", "pending_create"),
+        ("refining", "begin_create", "pending_create"),
         ("pending_create", "create_ok", "created"),
+        ("pending_create", "create_failed_to_draft", "draft"),
+        ("pending_create", "create_failed_to_ready", "ready"),
+        ("pending_create", "create_failed_to_refining", "refining"),
     ),
 )
 assert_terminal_states_have_no_outgoing(STUB_DRAFT_MACHINE)
@@ -138,25 +146,22 @@ def _store_path(base: Path | None = None) -> Path:
     return d / DRAFTS_FILE
 
 
+def _empty_store() -> dict[str, Any]:
+    return {"version": 1, "drafts": []}
+
+
 def _load(base: Path | None = None) -> dict[str, Any]:
     path = _store_path(base)
     if not path.exists():
-        return {"version": 1, "drafts": []}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return {"version": 1, "drafts": []}
-        data.setdefault("version", 1)
-        data.setdefault("drafts", [])
-        if not isinstance(data["drafts"], list):
-            data["drafts"] = []
-        return data
-    except (OSError, json.JSONDecodeError):
-        return {"version": 1, "drafts": []}
-
-
-def _empty_store() -> dict[str, Any]:
-    return {"version": 1, "drafts": []}
+        return _empty_store()
+    data = load_strict(path)
+    if not isinstance(data, dict):
+        raise CorruptStateError(f"expected JSON object at {path}")
+    data.setdefault("version", 1)
+    data.setdefault("drafts", [])
+    if not isinstance(data["drafts"], list):
+        data["drafts"] = []
+    return data
 
 
 def _find_draft_row(
@@ -170,22 +175,82 @@ def _find_draft_row(
     return None
 
 
-def _search_issue_by_title(
+def _create_failed_event(from_status: str) -> str:
+    if from_status == "ready":
+        return "create_failed_to_ready"
+    if from_status == "refining":
+        return "create_failed_to_refining"
+    return "create_failed_to_draft"
+
+
+def _stub_marker_payload(body: str) -> dict[str, Any] | None:
+    if MARKER_BEGIN not in body or MARKER_END not in body:
+        return None
+    start = body.index(MARKER_BEGIN) + len(MARKER_BEGIN)
+    end = body.index(MARKER_END, start)
+    chunk = body[start:end].strip()
+    if not chunk:
+        return None
+    try:
+        parsed = json.loads(chunk)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _issue_body_matches_draft(issue: dict[str, Any], draft_id: str) -> bool:
+    payload = _stub_marker_payload(str(issue.get("body") or ""))
+    return bool(payload and str(payload.get("id") or "") == draft_id)
+
+
+def _ensure_body_has_draft_id(row: dict[str, Any]) -> None:
+    draft_id = str(row.get("id") or "")
+    if not draft_id:
+        return
+    payload = _stub_marker_payload(str(row.get("body") or "")) or {}
+    if str(payload.get("id") or "") == draft_id:
+        return
+    payload.setdefault("issue_type", row.get("issue_type"))
+    payload.setdefault("title", row.get("title"))
+    payload.setdefault("source", row.get("source", "qa"))
+    payload["id"] = draft_id
+    payload.setdefault("status", "stub")
+    marker = render_stub_marker(payload)
+    body = str(row.get("body") or "")
+    if MARKER_BEGIN in body and MARKER_END in body:
+        body = re.sub(
+            re.escape(MARKER_BEGIN) + r".*?" + re.escape(MARKER_END),
+            marker.strip(),
+            body,
+            count=1,
+            flags=re.DOTALL,
+        )
+    else:
+        body = body.rstrip() + "\n\n" + marker
+    row["body"] = body
+
+
+def _search_issue_for_draft_resume(
     gh: GhClient,
     target: str,
-    title: str,
-) -> dict[str, Any] | None:
-    """Find an existing GitHub issue with an exact title match (create resume)."""
+    draft_id: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Search GitHub for an open issue whose PLATE-STUB marker matches ``draft_id``.
+
+    Returns ``(issue, error)``. ``error`` is set when the search API fails (resume must not POST).
+    """
+    q = f"repo:{target} is:issue is:open in:body {draft_id}"
+    encoded = quote_plus(q)
+    endpoint = f"search/issues?q={encoded}&per_page=10"
     try:
-        q = f'repo:{target} is:issue in:title {quote_plus(title)}'
-        data = gh.api(f"search/issues?q={q}&per_page=10") or {}
-        items = data.get("items") if isinstance(data, dict) else []
-        for it in items or []:
-            if isinstance(it, dict) and (it.get("title") or "") == title:
-                return it
-    except Exception:
-        return None
-    return None
+        data = gh.api(endpoint) or {}
+    except Exception as exc:
+        return None, str(exc)
+    items = data.get("items") if isinstance(data, dict) else []
+    for it in items or []:
+        if isinstance(it, dict) and _issue_body_matches_draft(it, draft_id):
+            return it, None
+    return None, None
 
 
 def render_stub_marker(payload: dict[str, Any]) -> str:
@@ -240,6 +305,7 @@ def build_stub_body(
     parent_epic: str | int | None = None,
     related_links: list[str] | None = None,
     source: str = "qa",
+    draft_id: str | None = None,
     extra_sections: dict[str, str] | None = None,
 ) -> str:
     itype = normalize_issue_type(issue_type)
@@ -303,16 +369,15 @@ def build_stub_body(
                 "",
             ]
         )
-    lines.append(
-        render_stub_marker(
-            {
-                "issue_type": itype,
-                "title": title,
-                "source": source,
-                "status": "stub",
-            }
-        )
-    )
+    marker_payload: dict[str, Any] = {
+        "issue_type": itype,
+        "title": title,
+        "source": source,
+        "status": "stub",
+    }
+    if draft_id:
+        marker_payload["id"] = draft_id
+    lines.append(render_stub_marker(marker_payload))
     return "\n".join(lines)
 
 
@@ -477,6 +542,7 @@ def author_stub(
         # First line / sentence of intent
         clean_title = re.split(r"[\n.]", text)[0].strip()[:120] or "Untitled stub"
     display = format_stub_title(itype, clean_title)
+    draft_id = f"stub-{uuid.uuid4().hex[:10]}"
     body = build_stub_body(
         issue_type=itype,
         title=clean_title,
@@ -485,6 +551,7 @@ def author_stub(
         parent_epic=parent_epic,
         related_links=related_links,
         source=source,
+        draft_id=draft_id,
     )
     labs = default_labels_for_type(itype, as_stub=True)
     for lab in labels or []:
@@ -495,7 +562,7 @@ def author_stub(
             pass
     ts = _now()
     draft = StubDraft(
-        id=f"stub-{uuid.uuid4().hex[:10]}",
+        id=draft_id,
         issue_type=itype,
         title=display,
         body=body,
@@ -560,10 +627,6 @@ def refine_stub(
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Refine a stub draft from further Q&A / contemplation answers."""
-    preview = _load(base_dir)
-    if _find_draft_row(preview, draft_id) is None:
-        return {"ok": False, "error": f"draft not found: {draft_id}"}
-
     path = _store_path(base_dir)
     with locked_json(path, missing_factory=_empty_store) as data:
         found = _find_draft_row(data, draft_id)
@@ -714,6 +777,28 @@ def create_stub_issue(
 
     #634: hydrate remaining from durable budget when use_live_budget; block if est exceeds remaining.
     """
+    store_id = str((draft or {}).get("id") or draft_id or "")
+    if not store_id and draft_id:
+        store_id = draft_id
+    path = _store_path(base_dir)
+
+    if not dry_run and store_id:
+        with locked_json(path, missing_factory=_empty_store) as data:
+            row = _find_draft_row(data, store_id)
+            if row and str(row.get("status") or "") == "created":
+                return {
+                    "ok": True,
+                    "dry_run": False,
+                    "title": str(row.get("title") or ""),
+                    "body": str(row.get("body") or ""),
+                    "labels": list(row.get("labels") or []),
+                    "repo": resolve_repo(repo),
+                    "draft_id": row.get("id"),
+                    "number": row.get("github_number"),
+                    "url": row.get("github_url"),
+                    "status": "created",
+                }
+
     found = draft
     if draft_id and not found:
         found = get_stub(draft_id, base_dir=base_dir)
@@ -791,22 +876,9 @@ def create_stub_issue(
         return payload
 
     gh = client or GhClient()
-    store_id = str(found.get("id") or "")
+    store_id = str(found.get("id") or store_id or "")
     if not store_id:
         return {"ok": False, "error": "draft id required", "dry_run": False}
-
-    status = str(found.get("status") or STUB_DRAFT_MACHINE.initial)
-    if status == "created":
-        payload.update(
-            {
-                "number": found.get("github_number"),
-                "url": found.get("github_url"),
-                "status": "created",
-            }
-        )
-        return _charge(payload)
-
-    path = _store_path(base_dir)
 
     def _persist_created(number: Any, url: Any, *, resumed: bool) -> dict[str, Any]:
         with locked_json(path, missing_factory=_empty_store) as data:
@@ -827,7 +899,7 @@ def create_stub_issue(
             row["updated_at"] = _now()
         notes = list(payload.get("notes") or [])
         if resumed:
-            notes.append("create resumed: linked existing GitHub issue by title")
+            notes.append("create resumed: linked existing GitHub issue by draft id")
         out = dict(payload)
         out["notes"] = notes
         out.update({"number": number, "url": url, "status": "created"})
@@ -835,27 +907,55 @@ def create_stub_issue(
             out["resumed"] = True
         return _charge(out)
 
-    if status != "pending_create":
-        with locked_json(path, missing_factory=_empty_store) as data:
-            row = _find_draft_row(data, store_id)
-            if not row:
-                return {"ok": False, "error": f"draft not found: {store_id}", "dry_run": False}
-            cur = str(row.get("status") or STUB_DRAFT_MACHINE.initial)
+    resuming = False
+    post_body = body
+    with locked_json(path, missing_factory=_empty_store) as data:
+        row = _find_draft_row(data, store_id)
+        if not row:
+            return {"ok": False, "error": f"draft not found: {store_id}", "dry_run": False}
+        status = str(row.get("status") or STUB_DRAFT_MACHINE.initial)
+        if status == "created":
+            payload.update(
+                {
+                    "number": row.get("github_number"),
+                    "url": row.get("github_url"),
+                    "status": "created",
+                }
+            )
+            return payload
+        resuming = status == "pending_create"
+        if not resuming:
+            _ensure_body_has_draft_id(row)
+            post_body = str(row.get("body") or body)
+            cur = status
+            meta = row.setdefault("metadata", {})
+            meta["pending_create_from"] = cur
             try:
                 row["status"] = stub_draft_transition(cur, "begin_create")
             except IllegalTransition as exc:
                 return {"ok": False, "error": str(exc), "dry_run": False, "draft_id": store_id}
             row["updated_at"] = _now()
 
-    existing = _search_issue_by_title(gh, target, title)
-    if existing:
-        number = existing.get("number")
-        url = existing.get("html_url")
-        return _persist_created(number, url, resumed=True)
+    if resuming:
+        existing, search_err = _search_issue_for_draft_resume(gh, target, store_id)
+        if search_err:
+            return {
+                "ok": False,
+                "error": f"create resume search failed: {search_err}",
+                "dry_run": False,
+                "draft_id": store_id,
+                "status": "pending_create",
+            }
+        if existing:
+            return _persist_created(
+                existing.get("number"),
+                existing.get("html_url"),
+                resumed=True,
+            )
 
     fields: dict[str, Any] = {
         "title": title,
-        "body": body,
+        "body": post_body,
         "labels": labels,
     }
     if milestone_num is not None:
@@ -863,12 +963,31 @@ def create_stub_issue(
     try:
         created = gh.api(f"repos/{target}/issues", method="POST", fields=fields)
         if not isinstance(created, dict):
+            _rollback_pending_create(path, store_id)
             return {"ok": False, "error": "unexpected API response", "dry_run": False}
         number = created.get("number")
         url = created.get("html_url")
         return _persist_created(number, url, resumed=False)
     except Exception as exc:
+        _rollback_pending_create(path, store_id)
         return {"ok": False, "error": str(exc), "dry_run": False, "draft_id": store_id}
+
+
+def _rollback_pending_create(path: Path, store_id: str) -> None:
+    with locked_json(path, missing_factory=_empty_store) as data:
+        row = _find_draft_row(data, store_id)
+        if not row:
+            return
+        if str(row.get("status") or "") != "pending_create":
+            return
+        prev = str((row.get("metadata") or {}).get("pending_create_from") or "draft")
+        try:
+            row["status"] = stub_draft_transition(
+                "pending_create", _create_failed_event(prev)
+            )
+        except IllegalTransition:
+            row["status"] = "draft"
+        row["updated_at"] = _now()
 
 
 def author_and_create(

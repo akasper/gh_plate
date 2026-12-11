@@ -12,6 +12,7 @@ from plate_core.stubs import (
     STUB_DRAFT_MACHINE,
     STUB_DRAFT_STATUS_DOC,
     _empty_store,
+    _search_issue_for_draft_resume,
     _store_path,
     author_stub,
     create_stub_issue,
@@ -19,6 +20,7 @@ from plate_core.stubs import (
     estimate_stub_cost,
     list_stubs,
     refine_stub,
+    render_stub_marker,
     stub_draft_reachable_states,
     stub_draft_transition,
     stubs_feed_items,
@@ -196,12 +198,8 @@ class TestAuthorRefine(unittest.TestCase):
         )
         self.assertTrue(c["ok"])
         self.assertEqual(c["number"], 99)
-        post_calls = [
-            c
-            for c in mock.api.call_args_list
-            if c.kwargs.get("method") == "POST"
-        ]
-        self.assertEqual(len(post_calls), 1)
+        self.assertEqual(mock.api.call_count, 1)
+        self.assertEqual(mock.api.call_args.kwargs.get("method"), "POST")
         updated = list_stubs(status="created", base_dir=self.base)
         self.assertEqual(len(updated), 1)
         self.assertEqual(updated[0]["github_number"], 99)
@@ -268,10 +266,9 @@ class TestStubDraftStateMachine(unittest.TestCase):
     def test_transitions_table(self):
         with self.assertRaises(IllegalTransition):
             stub_draft_transition("created", "refine")
-        with self.assertRaises(IllegalTransition):
-            stub_draft_transition("refining", "begin_create")
-        with self.assertRaises(IllegalTransition):
-            stub_draft_transition("ready", "refine")
+        self.assertEqual(stub_draft_transition("ready", "refine"), "refining")
+        self.assertEqual(stub_draft_transition("refining", "begin_create"), "pending_create")
+        self.assertEqual(stub_draft_transition("ready", "mark_ready"), "ready")
 
         r = author_stub(
             "Add feed ranking",
@@ -323,7 +320,7 @@ class TestStubDraftStateMachine(unittest.TestCase):
             use_live_budget=False,
         )
         did = r["draft"]["id"]
-        title = r["draft"]["title"]
+        marker_body = render_stub_marker({"id": did, "status": "stub"})
         path = _store_path(self.base)
         with locked_json(path, missing_factory=_empty_store) as data:
             row = next(d for d in data["drafts"] if d["id"] == did)
@@ -333,12 +330,14 @@ class TestStubDraftStateMachine(unittest.TestCase):
 
         def _api(url, method="GET", fields=None):
             if url.startswith("search/issues"):
+                self.assertNotIn(" ", url.split("?", 1)[-1])
                 return {
                     "items": [
                         {
-                            "title": title,
+                            "title": "other",
                             "number": 77,
                             "html_url": "https://example.com/77",
+                            "body": f"pre\n{marker_body}\n",
                         }
                     ]
                 }
@@ -358,14 +357,58 @@ class TestStubDraftStateMachine(unittest.TestCase):
         self.assertTrue(c.get("ok"), c)
         self.assertEqual(c.get("number"), 77)
         self.assertTrue(c.get("resumed"))
-        post_calls = [
-            cargs
-            for cargs in mock.api.call_args_list
-            if len(cargs[0]) > 1 and cargs[1].get("method") == "POST"
-        ]
-        self.assertEqual(post_calls, [])
+        self.assertFalse(
+            any(c.kwargs.get("method") == "POST" for c in mock.api.call_args_list)
+        )
         updated = list_stubs(status="created", base_dir=self.base)
         self.assertEqual(updated[0]["github_number"], 77)
+
+    def test_resume_search_query_encoded(self):
+        mock = MagicMock(return_value={"items": []})
+        _search_issue_for_draft_resume(mock, "akasper/plate", "stub-deadbeef")
+        url = mock.api.call_args[0][0]
+        self.assertTrue(url.startswith("search/issues?q="))
+        self.assertNotIn(" ", url)
+
+    def test_resume_search_error_stays_pending(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        path = _store_path(self.base)
+        with locked_json(path, missing_factory=_empty_store) as data:
+            row = next(d for d in data["drafts"] if d["id"] == did)
+            row["status"] = "pending_create"
+        mock = MagicMock()
+        mock.api.side_effect = RuntimeError("PROTOCOL_ERROR")
+        out = create_stub_issue(
+            did,
+            dry_run=False,
+            client=mock,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        self.assertFalse(out.get("ok"))
+        self.assertEqual(
+            list_stubs(status="pending_create", base_dir=self.base)[0]["status"],
+            "pending_create",
+        )
+
+    def test_create_failed_returns_to_ready(self):
+        r = author_stub("x", issue_type="Feature", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        refine_stub(did, mark_ready=True, base_dir=self.base)
+        mock = MagicMock()
+        mock.api.side_effect = RuntimeError("422 Validation Failed")
+        out = create_stub_issue(
+            did,
+            dry_run=False,
+            client=mock,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        self.assertFalse(out.get("ok"))
+        self.assertEqual(list_stubs(status="ready", base_dir=self.base)[0]["status"], "ready")
 
 
 if __name__ == "__main__":
