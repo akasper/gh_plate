@@ -64,7 +64,12 @@ KNOWN_PROFILES: frozenset[str] = frozenset(
 def profiles_for_tool(name: str) -> frozenset[str]:
     """Return named profiles that include ``name`` (used for filtering and docs)."""
     profiles: set[str] = set()
-    if name in ("plate_health", "plate_epic_status", "plate_features"):
+    if name in (
+        "plate_health",
+        "plate_epic_status",
+        "plate_features",
+        "plate_issue_timeline",
+    ):
         profiles.add("issue")
     elif name.startswith("plate_task_"):
         profiles.add("task")
