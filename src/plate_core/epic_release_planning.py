@@ -725,12 +725,14 @@ def build_er_plan_from_session(
         "multi_select": False,
     }
     # Keep pending file payload in sync when saved
-    if plan.get("path") and plan.get("status") in ("pending_approval", "pending", None, ""):
+    from .planning import normalize_plan_status
+
+    from .planning import persist_plan_record
+
+    if plan.get("path") and normalize_plan_status(plan.get("status")) == "pending_approval":
         plan["ask_user_question"] = approval_payload
         try:
-            Path(plan["path"]).write_text(
-                json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
+            plan = persist_plan_record(Path(plan["path"]), plan)
         except OSError:
             pass
     est_tokens = int(cost_est.get("estimated_tokens") or 0)
@@ -771,8 +773,10 @@ def er_plan_ask_user_payload(plan: dict[str, Any]) -> dict[str, Any]:
     pid = str(plan.get("id") or "er-plan")
     kind = str(plan.get("kind") or "epic")
     title = str(plan.get("title") or "untitled")[:80]
-    status = str(plan.get("status") or "pending_approval")
-    if status in ("revise_requested", "revised"):
+    from .planning import normalize_plan_status
+
+    status = normalize_plan_status(plan.get("status"))
+    if status == "revise_requested":
         return {
             "item_id": pid,
             "item_type": "er_planning_approval",
@@ -853,11 +857,11 @@ def resubmit_er_plan(
     # Prefer ER-shaped TUI after resubmit
     plan["ask_user_question"] = er_plan_ask_user_payload(plan)
     plan["approval_prompt"] = plan["ask_user_question"].get("question")
+    from .planning import persist_plan_record
+
     if plan.get("path"):
         try:
-            Path(plan["path"]).write_text(
-                json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
+            plan = persist_plan_record(Path(plan["path"]), plan)
         except OSError:
             pass
     out["plan"] = plan
@@ -914,11 +918,11 @@ def decide_er_plan(
         # Keep ER TUI on the still-pending plan
         plan["ask_user_question"] = er_plan_ask_user_payload(plan)
         plan["approval_prompt"] = plan["ask_user_question"].get("question")
+        from .planning import persist_plan_record
+
         if plan.get("path"):
             try:
-                Path(plan["path"]).write_text(
-                    json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-                )
+                plan = persist_plan_record(Path(plan["path"]), plan)
             except OSError:
                 pass
         out["plan"] = plan
@@ -962,16 +966,16 @@ def er_planning_feed_items(
     limit: int = 10,
 ) -> list[dict[str, Any]]:
     """Feed rows for pending/revise epic/release plans + incomplete ER sessions (#629/#640)."""
-    from .planning import list_actionable_plans
+    from .planning import list_actionable_plans, normalize_plan_status
 
     items: list[dict[str, Any]] = []
     for pl in list_actionable_plans(base_dir=pending_dir, limit=limit * 2):
         kind = str(pl.get("kind") or "")
         if kind not in ("epic", "release"):
             continue
-        st = str(pl.get("status") or "pending_approval")
+        st = normalize_plan_status(pl.get("status"))
         pid = str(pl.get("id") or "er-plan")
-        revised = st in ("revise_requested", "revised")
+        revised = st == "revise_requested"
         auj = pl.get("ask_user_question") or er_plan_ask_user_payload(pl)
         # Ensure revise_requested has resubmit option even if stale payload
         if revised and not any(
