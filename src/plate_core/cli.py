@@ -174,6 +174,7 @@ from .monitoring import (
     run_market_monitor_procedure,
 )
 from .stubs import (
+    abandon_stub_create,
     author_and_create,
     author_stub,
     create_stub_issue,
@@ -253,6 +254,7 @@ from .hybrid import (
 )
 from .scheduled_ops import (
     complete_op_run,
+    renew_op_run_lease,
     list_op_runs,
     list_ops,
     plan_op,
@@ -478,6 +480,22 @@ def cmd_what_next(args: argparse.Namespace) -> int:
     if out.get("prompt_segment"):
         print(f"Prompt: {out.get('prompt_segment')}")
     return 0 if not out.get("error") else 1
+
+
+def cmd_issue_timeline(args: argparse.Namespace) -> int:
+    from .issue_timeline import build_issue_timeline, render_compact
+
+    repo = resolve_repo(args.repo)
+    timeline = build_issue_timeline(repo, int(args.issue))
+    if args.json:
+        print(json.dumps(timeline))
+        return 0
+    compact = render_compact(timeline)
+    if compact:
+        print(compact)
+    else:
+        print(f"no lifecycle events for {repo}#{args.issue}")
+    return 0
 
 
 def cmd_epic_status(args: argparse.Namespace) -> int:
@@ -2807,6 +2825,7 @@ def cmd_scheduled_ops(args: argparse.Namespace) -> int:
             getattr(args, "plan", None),
             getattr(args, "runs", False),
             getattr(args, "complete", None),
+            getattr(args, "renew", None),
         ]
     ):
         if getattr(args, "status", False) or (
@@ -2815,6 +2834,7 @@ def cmd_scheduled_ops(args: argparse.Namespace) -> int:
             and not getattr(args, "plan", None)
             and not getattr(args, "runs", False)
             and not getattr(args, "complete", None)
+            and not getattr(args, "renew", None)
         ):
             st = scheduled_ops_status(
                 risk_tolerance=str(getattr(args, "risk_tolerance", None) or "medium")
@@ -2898,6 +2918,32 @@ def cmd_scheduled_ops(args: argparse.Namespace) -> int:
             print(json.dumps(out))
             return 0 if out.get("ok") else 1
         print(f"complete ok={out.get('ok')}")
+        return 0 if out.get("ok") else 1
+
+    if getattr(args, "renew", None):
+        extend = getattr(args, "renew_extend_sec", None)
+        if extend is not None:
+            try:
+                extend = int(extend)
+            except (TypeError, ValueError, OverflowError):
+                payload = {
+                    "ok": False,
+                    "error": "extend_sec must be an integer",
+                    "extend_sec": extend,
+                }
+                if args.json:
+                    print(json.dumps(payload))
+                    return 1
+                print(payload["error"])
+                return 1
+        out = renew_op_run_lease(
+            str(args.renew),
+            extend_sec=extend,
+        )
+        if args.json:
+            print(json.dumps(out))
+            return 0 if out.get("ok") else 1
+        print(f"renew ok={out.get('ok')} lease_until={out.get('lease_until')}")
         return 0 if out.get("ok") else 1
 
     return 0
@@ -3723,6 +3769,17 @@ def cmd_stub(args: argparse.Namespace) -> int:
         for d in rows:
             print(f"{d.get('id')} [{d.get('status')}] {d.get('issue_type')}: {d.get('title')}")
         return 0
+
+    if getattr(args, "abandon", None):
+        out = abandon_stub_create(
+            str(args.abandon),
+            force=bool(getattr(args, "force", False)),
+        )
+        if args.json:
+            print(json.dumps(out))
+            return 0 if out.get("ok") else 1
+        print(f"ok={out.get('ok')} status={out.get('status')}")
+        return 0 if out.get("ok") else 1
 
     if getattr(args, "refine", None):
         ac = []
@@ -5221,6 +5278,17 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--json", action="store_true", help="Output JSON")
     status.set_defaults(func=cmd_epic_status)
 
+    issue_cmd = sub.add_parser("issue", help="Issue lifecycle commands")
+    issue_sub = issue_cmd.add_subparsers(dest="issue_command", required=True)
+    issue_timeline = issue_sub.add_parser(
+        "timeline",
+        help="Show compact lifecycle timeline from the local event log (#1423)",
+    )
+    issue_timeline.add_argument("issue", type=int, help="Issue number")
+    issue_timeline.add_argument("--repo", help="owner/name; defaults to git remote origin")
+    issue_timeline.add_argument("--json", action="store_true", help="Output JSON timeline")
+    issue_timeline.set_defaults(func=cmd_issue_timeline)
+
     features = sub.add_parser("features", help="Show optional PLATE feature detection")
     features.add_argument("--repo", help="owner/name; defaults to git remote origin")
     features.add_argument("--json", action="store_true", help="Output JSON")
@@ -6133,6 +6201,14 @@ def build_parser() -> argparse.ArgumentParser:
     sops.add_argument("--run-status", dest="run_status", default="all")
     sops.add_argument("--complete", metavar="RUN_ID")
     sops.add_argument("--complete-status", dest="complete_status", default="done")
+    sops.add_argument("--renew", metavar="RUN_ID", help="Renew lease on a live run (#1377)")
+    sops.add_argument(
+        "--renew-extend-sec",
+        dest="renew_extend_sec",
+        type=int,
+        default=None,
+        help="Seconds to extend lease (default: op lease window)",
+    )
     sops.add_argument("--note", default="")
     sops.add_argument("--limit", type=int, default=50)
     sops.add_argument(
@@ -6425,6 +6501,16 @@ def build_parser() -> argparse.ArgumentParser:
     stub.add_argument("--note", default="")
     stub.add_argument("--ready", action="store_true", help="With --refine: mark ready-to-work")
     stub.add_argument("--create", metavar="DRAFT_ID", help="Create GitHub issue from draft")
+    stub.add_argument(
+        "--abandon",
+        metavar="DRAFT_ID",
+        help="Abandon pending_create and return draft to pre-create status (#1395)",
+    )
+    stub.add_argument(
+        "--force",
+        action="store_true",
+        help="With --abandon: allow abandoning ambiguous pending_create after list scan",
+    )
     stub.add_argument("--apply", action="store_true", help="Actually create (default dry for --create; with --intent creates on GH)")
     stub.add_argument("--dry-create", dest="dry_create", action="store_true", help="After author, dry-run create payload")
     stub.add_argument("--feed", action="store_true")

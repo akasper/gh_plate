@@ -21,6 +21,7 @@ from .bootstrap import run_bootstrap
 from .context_map import get_context_route, list_context_routes
 from .epics import get_epic_status
 from .features import get_features
+from .issue_timeline import build_issue_timeline, render_compact
 from .health import get_health
 from .mcp.tools import InitPlaywrightTool, RecordE2eGifTool, ValidateE2eTestsTool
 from .pr_babysit import (
@@ -123,6 +124,7 @@ from .monitoring import (
     run_market_monitor_procedure,
 )
 from .stubs import (
+    abandon_stub_create,
     author_and_create,
     author_stub,
     create_stub_issue,
@@ -207,6 +209,7 @@ from .hybrid import (
 )
 from .scheduled_ops import (
     complete_op_run,
+    renew_op_run_lease,
     list_op_runs,
     list_ops,
     plan_op,
@@ -336,6 +339,19 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
         elif name == "plate_epic_status":
             report = get_epic_status(args.get("repo"))
             payload = report.to_dict()
+        elif name == "plate_issue_timeline":
+            from .health import resolve_repo
+
+            target = resolve_repo(args.get("repo"))
+            issue_raw = args.get("issue")
+            if issue_raw is None:
+                raise ValueError("issue is required")
+            try:
+                issue_number = int(issue_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("issue must be an integer") from exc
+            timeline = build_issue_timeline(target, issue_number)
+            payload = {**timeline, "compact": render_compact(timeline)}
         elif name == "init_playwright":
             payload = InitPlaywrightTool.execute(
                 args.get("repo_path", "."),
@@ -1228,6 +1244,11 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
                 note=args.get("note"),
                 mark_ready=bool(args.get("mark_ready") or args.get("ready") or False),
             )
+        elif name == "plate_stub_abandon":
+            payload = abandon_stub_create(
+                str(args.get("draft_id") or args.get("id") or ""),
+                force=bool(args.get("force")),
+            )
         elif name == "plate_stub_create":
             br = args.get("budget_remaining")
             if br is not None:
@@ -1799,6 +1820,27 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
                 status=str(args.get("status") or "done"),
                 note=str(args.get("note") or ""),
             )
+        elif name == "plate_scheduled_op_renew":
+            ext = args.get("extend_sec")
+            if ext is not None:
+                try:
+                    ext = int(ext)
+                except (TypeError, ValueError, OverflowError):
+                    payload = {
+                        "ok": False,
+                        "error": "extend_sec must be an integer",
+                        "extend_sec": ext,
+                    }
+                else:
+                    payload = renew_op_run_lease(
+                        str(args.get("run_id") or args.get("id") or ""),
+                        extend_sec=ext,
+                    )
+            else:
+                payload = renew_op_run_lease(
+                    str(args.get("run_id") or args.get("id") or ""),
+                    extend_sec=None,
+                )
         elif name == "plate_scheduled_ops_feed":
             payload = {
                 "items": ops_feed_items(
@@ -2274,6 +2316,27 @@ def run() -> None:
                                             "description": "owner/name. Optional if running inside repo clone.",
                                         }
                                     },
+                                },
+                            },
+                            {
+                                "name": "plate_issue_timeline",
+                                "description": (
+                                    "Return structured lifecycle timeline and compact text "
+                                    "for one issue from the local JSONL event log (#1423)."
+                                ),
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "repo": {
+                                            "type": "string",
+                                            "description": "owner/name. Optional if running inside repo clone.",
+                                        },
+                                        "issue": {
+                                            "type": "integer",
+                                            "description": "GitHub issue number.",
+                                        },
+                                    },
+                                    "required": ["issue"],
                                 },
                             },
                             {
@@ -3937,6 +4000,22 @@ def run() -> None:
                                 },
                             },
                             {
+                                "name": "plate_stub_abandon",
+                                "description": "Abandon pending_create stub draft and return to pre-create status (#1395).",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "draft_id": {"type": "string"},
+                                        "id": {"type": "string"},
+                                        "force": {
+                                            "type": "boolean",
+                                            "description": "Allow abandoning ambiguous pending_create when list finds no marker match",
+                                        },
+                                    },
+                                    "required": ["draft_id"],
+                                },
+                            },
+                            {
                                 "name": "plate_stub_create",
                                 "description": "Create GitHub issue from stub draft (dry_run default true) (#637). #634 budget gate.",
                                 "inputSchema": {
@@ -4818,6 +4897,18 @@ def run() -> None:
                                         "run_id": {"type": "string"},
                                         "status": {"type": "string"},
                                         "note": {"type": "string"},
+                                    },
+                                    "required": ["run_id"],
+                                },
+                            },
+                            {
+                                "name": "plate_scheduled_op_renew",
+                                "description": "Renew lease on a live scheduled op run while lease is active (#1377).",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "run_id": {"type": "string"},
+                                        "extend_sec": {"type": "integer"},
                                     },
                                     "required": ["run_id"],
                                 },

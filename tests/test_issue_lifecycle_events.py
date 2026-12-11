@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import subprocess
 import threading
 import unittest
 from pathlib import Path
@@ -279,6 +280,24 @@ class IssueLifecycleEventLogTests(unittest.TestCase):
             )
             self.assertEqual(len(row["summary"]), 500)
             self.assertTrue(row["summary"].endswith("…"))
+
+
+class EventsPlateRootTests(unittest.TestCase):
+    def test_append_uses_git_toplevel_when_plate_root_omitted(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "src" / "deep"
+            sub.mkdir(parents=True)
+            subprocess.run(["git", "init"], cwd=root, capture_output=True, check=True)
+            with unittest.mock.patch("pathlib.Path.cwd", return_value=sub):
+                append_issue_lifecycle_event(
+                    "o/r",
+                    4,
+                    event_type="error",
+                    summary="from-subdir",
+                )
+            log = root / ".agentic" / "events" / "o-r" / "issue-4.jsonl"
+            self.assertTrue(log.is_file())
 
 
 class IterateEventsTests(unittest.TestCase):

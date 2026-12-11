@@ -1,6 +1,7 @@
 """Tests for GhClient field serialization and resilience (#270 error/rate/secret)."""
 
 import json
+import subprocess
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -154,6 +155,17 @@ class GhClientResilienceTests(unittest.TestCase):
                 client.api("repos/o/r", retries=2, base_backoff=0.01)
             self.assertIn("rate limit", str(ctx.exception))
             self.assertEqual(mock_run.call_count, 2)
+
+    def test_api_timeout_kills_subprocess_and_raises(self):
+        def runner(cmd, **kwargs):
+            if kwargs.get("timeout") is not None:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
+            return MagicMock(returncode=0, stdout="{}", stderr="")
+
+        client = GhClient(runner=runner)
+        with self.assertRaises(GhApiError) as ctx:
+            client.api("repos/o/r", timeout=0.1, retries=1)
+        self.assertIn("timed out", str(ctx.exception).lower())
 
 
 class GhClientDiscussionsTests(unittest.TestCase):

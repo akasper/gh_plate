@@ -11,20 +11,88 @@ Does not replace type-specific helpers (create_task, plan_epic) — unifies them
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote_plus
 
 from .github_client import GhClient
 from .health import resolve_repo
+from .state_store import (
+    CorruptStateError,
+    IllegalTransition,
+    Machine,
+    assert_terminal_states_have_no_outgoing,
+    load_strict,
+    locked_json,
+)
 
 STUBS_DIR = Path(".agentic/stubs")
 DRAFTS_FILE = "drafts.json"
 MARKER_BEGIN = "<!-- PLATE-STUB:BEGIN -->"
 MARKER_END = "<!-- PLATE-STUB:END -->"
+
+STUB_DRAFT_STATUS_DOC = "draft | refining | ready | pending_create | created"
+
+_CREATE_LEASE_SECONDS = 120
+_CREATE_POST_TIMEOUT_SEC = 60
+_RESUME_SINCE_MARGIN = timedelta(minutes=10)
+_RESUME_LIST_PER_PAGE = 100
+_RESUME_LIST_MAX_PAGES = 10
+_CREATE_AMBIGUOUS_META = "create_ambiguous_failure"
+_RESUME_LIST_CAP_ERROR = (
+    "resume list page cap reached without matching draft id; not posting"
+)
+_ABANDON_FORCE_HINT = (
+    "ambiguous pending_create: no matching issue found after full list scan; "
+    "the issue may still exist on GitHub — link via resume create or use "
+    "forced abandon (gh plate stub --abandon <id> --force)"
+)
+
+STUB_DRAFT_MACHINE = Machine(
+    "stub_draft",
+    states=("draft", "refining", "ready", "pending_create", "created"),
+    initial="draft",
+    terminal=("created",),
+    table=(
+        ("draft", "refine", "refining"),
+        ("refining", "refine", "refining"),
+        ("ready", "refine", "refining"),
+        ("draft", "mark_ready", "ready"),
+        ("refining", "mark_ready", "ready"),
+        ("ready", "mark_ready", "ready"),
+        ("draft", "begin_create", "pending_create"),
+        ("ready", "begin_create", "pending_create"),
+        ("refining", "begin_create", "pending_create"),
+        ("pending_create", "create_ok", "created"),
+        ("pending_create", "create_failed_to_draft", "draft"),
+        ("pending_create", "create_failed_to_ready", "ready"),
+        ("pending_create", "create_failed_to_refining", "refining"),
+    ),
+)
+assert_terminal_states_have_no_outgoing(STUB_DRAFT_MACHINE)
+
+
+def stub_draft_transition(current: str, event: str) -> str:
+    """Apply one explicit stub-draft event; raises ``IllegalTransition`` when illegal."""
+    return STUB_DRAFT_MACHINE.next(current, event)
+
+
+def stub_draft_reachable_states() -> set[str]:
+    """States reachable from ``draft`` via the transition table (includes initial)."""
+    reachable = {STUB_DRAFT_MACHINE.initial}
+    changed = True
+    while changed:
+        changed = False
+        for (from_state, _event), to_state in STUB_DRAFT_MACHINE.table.items():
+            if from_state in reachable and to_state not in reachable:
+                reachable.add(to_state)
+                changed = True
+    return reachable
 
 ISSUE_TYPES = (
     "Feature",
@@ -61,7 +129,7 @@ class StubDraft:
     title: str
     body: str
     labels: list[str] = field(default_factory=list)
-    status: str = "draft"  # draft | pending_create | created | refining | ready
+    status: str = "draft"  # draft | refining | ready | pending_create | created
     acceptance_criteria: list[str] = field(default_factory=list)
     parent_epic: str | int | None = None
     milestone: str | int | None = None
@@ -94,28 +162,306 @@ def _store_path(base: Path | None = None) -> Path:
     return d / DRAFTS_FILE
 
 
+def _empty_store() -> dict[str, Any]:
+    return {"version": 1, "drafts": []}
+
+
 def _load(base: Path | None = None) -> dict[str, Any]:
     path = _store_path(base)
     if not path.exists():
-        return {"version": 1, "drafts": []}
+        return _empty_store()
+    data = load_strict(path)
+    if not isinstance(data, dict):
+        raise CorruptStateError(f"expected JSON object at {path}")
+    data.setdefault("version", 1)
+    data.setdefault("drafts", [])
+    if not isinstance(data["drafts"], list):
+        data["drafts"] = []
+    return data
+
+
+def _find_draft_row(
+    data: dict[str, Any], draft_id: str
+) -> dict[str, Any] | None:
+    for d in data.get("drafts") or []:
+        if d.get("id") == draft_id or (
+            draft_id.isdigit() and d.get("github_number") == int(draft_id)
+        ):
+            return d
+    return None
+
+
+_CREATE_DEFINITE_ROLLBACK_HTTP = frozenset({400, 401, 403, 404, 410, 422})
+
+
+def _http_status_from_api_error(exc: BaseException) -> int | None:
+    msg = str(exc)
+    for pat in (r"\bHTTP\s+(\d{3})\b", r"\bgh:\s*HTTP\s+(\d{3})\b"):
+        m = re.search(pat, msg, re.I)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _should_rollback_pending_create(exc: BaseException) -> bool:
+    """True only for definite client errors where GitHub did not create the issue."""
+    code = _http_status_from_api_error(exc)
+    return code in _CREATE_DEFINITE_ROLLBACK_HTTP if code is not None else False
+
+
+def _is_ambiguous_create_error(exc: BaseException) -> bool:
+    """Timeouts, 5xx, and non-HTTP errors may still have created the issue on GitHub."""
+    code = _http_status_from_api_error(exc)
+    if code is None:
+        return True
+    if code >= 500:
+        return True
+    if code in _CREATE_DEFINITE_ROLLBACK_HTTP:
+        return False
+    return True
+
+
+def _should_rollback_after_create_attempts(
+    excs: list[BaseException],
+    *,
+    ambiguous_prior: bool = False,
+) -> bool:
+    """Never roll back when any POST attempt was ambiguous (retries may hide a created issue)."""
+    if ambiguous_prior:
+        return False
+    if not excs:
+        return False
+    if any(_is_ambiguous_create_error(exc) for exc in excs):
+        return False
+    return _should_rollback_pending_create(excs[-1])
+
+
+def _parse_iso8601(ts: str) -> datetime:
+    text = (ts or "").strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    return datetime.fromisoformat(text)
+
+
+def _create_failed_event(from_status: str) -> str:
+    if from_status == "ready":
+        return "create_failed_to_ready"
+    if from_status == "refining":
+        return "create_failed_to_refining"
+    return "create_failed_to_draft"
+
+
+def _iter_stub_marker_payloads(body: str) -> list[dict[str, Any]]:
+    """Parse every PLATE-STUB marker block in ``body`` (issues may quote several)."""
+    if MARKER_BEGIN not in body or MARKER_END not in body:
+        return []
+    pattern = re.escape(MARKER_BEGIN) + r"(.*?)" + re.escape(MARKER_END)
+    payloads: list[dict[str, Any]] = []
+    for chunk in re.findall(pattern, body, flags=re.DOTALL):
+        text = chunk.strip()
+        if not text:
+            continue
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            payloads.append(parsed)
+    return payloads
+
+
+def _stub_marker_payload(body: str) -> dict[str, Any] | None:
+    blocks = _iter_stub_marker_payloads(body)
+    return blocks[-1] if blocks else None
+
+
+def _issue_body_matches_draft(issue: dict[str, Any], draft_id: str) -> bool:
+    for payload in _iter_stub_marker_payloads(str(issue.get("body") or "")):
+        if str(payload.get("id") or "") == draft_id:
+            return True
+    return False
+
+
+def _ensure_body_has_draft_id(row: dict[str, Any]) -> None:
+    draft_id = str(row.get("id") or "")
+    if not draft_id:
+        return
+    body = str(row.get("body") or "")
+    blocks = _iter_stub_marker_payloads(body)
+    if blocks and all(str(block.get("id") or "") == draft_id for block in blocks):
+        return
+    payload = _stub_marker_payload(body) or {}
+    payload.setdefault("issue_type", row.get("issue_type"))
+    payload.setdefault("title", row.get("title"))
+    payload.setdefault("source", row.get("source", "qa"))
+    payload["id"] = draft_id
+    payload.setdefault("status", "stub")
+    marker = render_stub_marker(payload)
+    if MARKER_BEGIN in body and MARKER_END in body:
+        body = re.sub(
+            re.escape(MARKER_BEGIN) + r".*?" + re.escape(MARKER_END),
+            marker.strip(),
+            body,
+            count=1,
+            flags=re.DOTALL,
+        )
+    else:
+        body = body.rstrip() + "\n\n" + marker
+    row["body"] = body
+
+
+def _clear_create_lease(meta: dict[str, Any]) -> None:
+    for key in ("pending_create_owner", "pending_create_lease_until"):
+        meta.pop(key, None)
+
+
+def _clear_pending_create_tracking(meta: dict[str, Any]) -> None:
+    _clear_create_lease(meta)
+    meta.pop("pending_create_at", None)
+    meta.pop(_CREATE_AMBIGUOUS_META, None)
+
+
+def _primary_issue_label(labels: list[str]) -> str | None:
+    for lab in labels:
+        if lab in ISSUE_TYPES:
+            return lab
+    return None
+
+
+def _github_viewer_login(gh: GhClient) -> str | None:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return {"version": 1, "drafts": []}
-        data.setdefault("version", 1)
-        data.setdefault("drafts", [])
-        if not isinstance(data["drafts"], list):
-            data["drafts"] = []
-        return data
-    except (OSError, json.JSONDecodeError):
-        return {"version": 1, "drafts": []}
+        user = gh.api("user", retries=1)
+        if isinstance(user, dict):
+            login = str(user.get("login") or "").strip()
+            return login or None
+    except Exception:
+        return None
+    return None
 
 
-def _save(data: dict[str, Any], base: Path | None = None) -> Path:
-    path = _store_path(base)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return path
+def _release_create_lease_if_owner(path: Path, store_id: str, owner_id: str) -> None:
+    with locked_json(path, missing_factory=_empty_store) as data:
+        row = _find_draft_row(data, store_id)
+        if not row:
+            return
+        meta = row.setdefault("metadata", {})
+        if str(meta.get("pending_create_owner") or "") == owner_id:
+            _clear_create_lease(meta)
+            row["updated_at"] = _now()
+
+
+def _lease_held_by_other(meta: dict[str, Any], owner_id: str, *, now: datetime | None = None) -> bool:
+    other = str(meta.get("pending_create_owner") or "")
+    if not other or other == owner_id:
+        return False
+    until_raw = meta.get("pending_create_lease_until")
+    if not until_raw:
+        return False
+    try:
+        until = _parse_iso8601(str(until_raw))
+    except ValueError:
+        return False
+    clock = now or datetime.now(timezone.utc)
+    return until > clock
+
+
+def _stamp_pending_create_lease(row: dict[str, Any], owner_id: str) -> str:
+    meta = row.setdefault("metadata", {})
+    if not meta.get("pending_create_at"):
+        meta["pending_create_at"] = _now()
+    clock = datetime.now(timezone.utc)
+    meta["pending_create_owner"] = owner_id
+    meta["pending_create_lease_until"] = (
+        clock + timedelta(seconds=_CREATE_LEASE_SECONDS)
+    ).isoformat()
+    return str(meta["pending_create_at"])
+
+
+def _list_issue_for_draft_resume(
+    gh: GhClient,
+    target: str,
+    draft_id: str,
+    pending_create_at: str | None,
+    *,
+    filter_label: str | None = None,
+    creator: str | None = None,
+    narrow_filters: bool = True,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Paginated REST list (skips PRs) and match PLATE-STUB ``id`` in the body.
+
+    Uses ``since`` anchored at ``pending_create_at`` minus margin. Stops at page cap without
+    posting when the cap is reached and no marker match was found.
+    """
+    since_dt = datetime.now(timezone.utc) - timedelta(hours=24)
+    if pending_create_at:
+        try:
+            since_dt = _parse_iso8601(pending_create_at) - _RESUME_SINCE_MARGIN
+        except ValueError:
+            pass
+    since_param = (
+        since_dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    )
+    viewer: str | None = None
+    if narrow_filters:
+        viewer = creator if creator is not None else _github_viewer_login(gh)
+    for page in range(1, _RESUME_LIST_MAX_PAGES + 1):
+        query = (
+            f"state=all&since={quote_plus(since_param)}"
+            f"&per_page={_RESUME_LIST_PER_PAGE}&page={page}"
+        )
+        if narrow_filters and viewer:
+            query += f"&creator={quote_plus(viewer)}"
+        if narrow_filters and filter_label:
+            query += f"&labels={quote_plus(filter_label)}"
+        endpoint = f"repos/{target}/issues?{query}"
+        try:
+            data = gh.api(endpoint, retries=1)
+        except Exception as exc:
+            return None, str(exc)
+        items = data if isinstance(data, list) else []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            if it.get("pull_request"):
+                continue
+            if _issue_body_matches_draft(it, draft_id):
+                return it, None
+        if len(items) < _RESUME_LIST_PER_PAGE:
+            return None, None
+    return None, _RESUME_LIST_CAP_ERROR
+
+
+def _find_existing_issue_for_draft(
+    gh: GhClient,
+    target: str,
+    draft_id: str,
+    pending_create_at: str | None,
+    labels: list[str],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Narrow list (creator + type label), then broad scan by marker id only."""
+    filter_label = _primary_issue_label(labels)
+    found, err = _list_issue_for_draft_resume(
+        gh,
+        target,
+        draft_id,
+        pending_create_at,
+        filter_label=filter_label,
+        narrow_filters=True,
+    )
+    if found:
+        return found, None
+    if err and err != _RESUME_LIST_CAP_ERROR:
+        return None, err
+    found_broad, err_broad = _list_issue_for_draft_resume(
+        gh,
+        target,
+        draft_id,
+        pending_create_at,
+        narrow_filters=False,
+    )
+    if found_broad:
+        return found_broad, None
+    return None, err_broad or err
 
 
 def render_stub_marker(payload: dict[str, Any]) -> str:
@@ -170,6 +516,7 @@ def build_stub_body(
     parent_epic: str | int | None = None,
     related_links: list[str] | None = None,
     source: str = "qa",
+    draft_id: str | None = None,
     extra_sections: dict[str, str] | None = None,
 ) -> str:
     itype = normalize_issue_type(issue_type)
@@ -233,16 +580,15 @@ def build_stub_body(
                 "",
             ]
         )
-    lines.append(
-        render_stub_marker(
-            {
-                "issue_type": itype,
-                "title": title,
-                "source": source,
-                "status": "stub",
-            }
-        )
-    )
+    marker_payload: dict[str, Any] = {
+        "issue_type": itype,
+        "title": title,
+        "source": source,
+        "status": "stub",
+    }
+    if draft_id:
+        marker_payload["id"] = draft_id
+    lines.append(render_stub_marker(marker_payload))
     return "\n".join(lines)
 
 
@@ -407,6 +753,7 @@ def author_stub(
         # First line / sentence of intent
         clean_title = re.split(r"[\n.]", text)[0].strip()[:120] or "Untitled stub"
     display = format_stub_title(itype, clean_title)
+    draft_id = f"stub-{uuid.uuid4().hex[:10]}"
     body = build_stub_body(
         issue_type=itype,
         title=clean_title,
@@ -415,6 +762,7 @@ def author_stub(
         parent_epic=parent_epic,
         related_links=related_links,
         source=source,
+        draft_id=draft_id,
     )
     labs = default_labels_for_type(itype, as_stub=True)
     for lab in labels or []:
@@ -425,7 +773,7 @@ def author_stub(
             pass
     ts = _now()
     draft = StubDraft(
-        id=f"stub-{uuid.uuid4().hex[:10]}",
+        id=draft_id,
         issue_type=itype,
         title=display,
         body=body,
@@ -446,9 +794,13 @@ def author_stub(
         },
     )
     if persist:
-        data = _load(base_dir)
-        data["drafts"].append(draft.to_dict())
-        _save(data, base_dir)
+        path = _store_path(base_dir)
+        with locked_json(path, missing_factory=_empty_store) as data:
+            data.setdefault("version", 1)
+            drafts = data.setdefault("drafts", [])
+            if not isinstance(drafts, list):
+                data["drafts"] = drafts = []
+            drafts.append(draft.to_dict())
     est_tokens = int(cost_est.get("estimated_tokens") or 0)
     out: dict[str, Any] = {
         "ok": True,
@@ -486,81 +838,112 @@ def refine_stub(
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Refine a stub draft from further Q&A / contemplation answers."""
-    data = _load(base_dir)
-    found: dict[str, Any] | None = None
-    for d in data["drafts"]:
-        if d.get("id") == draft_id or (
-            draft_id.isdigit() and d.get("github_number") == int(draft_id)
-        ):
-            found = d
-            break
-    if not found:
-        return {"ok": False, "error": f"draft not found: {draft_id}"}
+    path = _store_path(base_dir)
+    with locked_json(path, missing_factory=_empty_store) as data:
+        found = _find_draft_row(data, draft_id)
+        if not found:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
 
-    if issue_type:
-        itype = normalize_issue_type(issue_type)
-        found["issue_type"] = itype
-        # Fix labels: replace type
-        labs = [l for l in (found.get("labels") or []) if l not in ISSUE_TYPES]
-        labs.insert(0, itype)
-        if "status:stub" not in labs and not mark_ready:
-            labs.append("status:stub")
-        if "need:refinement" not in labs and not mark_ready:
-            labs.append("need:refinement")
-        found["labels"] = labs
-        # Refresh title prefix
-        raw = re.sub(r"^\[Stub [^\]]+\]:\s*", "", str(found.get("title") or ""), flags=re.I)
-        found["title"] = format_stub_title(itype, raw)
+        status = str(found.get("status") or STUB_DRAFT_MACHINE.initial)
+        if status == "created":
+            if mark_ready:
+                return {
+                    "ok": False,
+                    "error": (
+                        "cannot mark ready after GitHub create: issue labels were "
+                        "set at create time and are not patched locally"
+                    ),
+                }
+            return {
+                "ok": False,
+                "error": (
+                    "cannot refine after GitHub create (status=created); "
+                    "local changes would not sync to the issue"
+                ),
+            }
+        if status == "pending_create":
+            return {
+                "ok": False,
+                "error": (
+                    "cannot refine while GitHub create is in flight "
+                    "(status=pending_create)"
+                ),
+            }
 
-    ac = list(found.get("acceptance_criteria") or [])
-    for a in add_acceptance or []:
-        if a and a not in ac:
-            ac.append(a)
-    # Parse answers dict into AC / notes
-    ans = answers or {}
-    for k, v in ans.items():
-        if v is None:
-            continue
-        note_line = f"{k}: {v}"
-        if str(k).lower() in ("acceptance", "ac", "criteria") and isinstance(v, list):
-            for item in v:
-                if item and str(item) not in ac:
-                    ac.append(str(item))
-        elif str(k).lower() in ("acceptance", "ac", "criteria") and isinstance(v, str):
-            if v not in ac:
-                ac.append(v)
-        else:
-            found.setdefault("refinement_notes", []).append(note_line)
-    found["acceptance_criteria"] = ac
+        event = "mark_ready" if mark_ready else "refine"
+        try:
+            found["status"] = stub_draft_transition(status, event)
+        except IllegalTransition as exc:
+            return {"ok": False, "error": str(exc)}
 
-    if summary_append:
-        found["body"] = str(found.get("body") or "") + f"\n\n## Refinement\n{summary_append.strip()}\n"
-    if note:
-        found.setdefault("refinement_notes", []).append(note)
-
-    # Rebuild body acceptance section lightly
-    body = str(found.get("body") or "")
-    if ac:
-        ac_block = "## Acceptance criteria\n" + "\n".join(f"- [ ] {a}" for a in ac) + "\n"
-        if "## Acceptance criteria" in body:
-            body = re.sub(
-                r"## Acceptance criteria\n(?:- \[[ x]\].*\n)*",
-                ac_block,
-                body,
-                count=1,
+        if issue_type:
+            itype = normalize_issue_type(issue_type)
+            found["issue_type"] = itype
+            labs = [l for l in (found.get("labels") or []) if l not in ISSUE_TYPES]
+            labs.insert(0, itype)
+            if "status:stub" not in labs and not mark_ready:
+                labs.append("status:stub")
+            if "need:refinement" not in labs and not mark_ready:
+                labs.append("need:refinement")
+            found["labels"] = labs
+            raw = re.sub(
+                r"^\[Stub [^\]]+\]:\s*", "", str(found.get("title") or ""), flags=re.I
             )
-        else:
-            body = body.replace("## Summary", ac_block + "\n## Summary", 1)
-        found["body"] = body
+            found["title"] = format_stub_title(itype, raw)
 
-    found["status"] = "ready" if mark_ready else "refining"
-    if mark_ready:
-        labs = [l for l in (found.get("labels") or []) if l not in ("status:stub", "need:refinement")]
-        labs.append("status:ready-to-work")
-        found["labels"] = labs
-    found["updated_at"] = _now()
-    _save(data, base_dir)
-    return {"ok": True, "draft": found}
+        ac = list(found.get("acceptance_criteria") or [])
+        for a in add_acceptance or []:
+            if a and a not in ac:
+                ac.append(a)
+        ans = answers or {}
+        for k, v in ans.items():
+            if v is None:
+                continue
+            note_line = f"{k}: {v}"
+            if str(k).lower() in ("acceptance", "ac", "criteria") and isinstance(v, list):
+                for item in v:
+                    if item and str(item) not in ac:
+                        ac.append(str(item))
+            elif str(k).lower() in ("acceptance", "ac", "criteria") and isinstance(v, str):
+                if v not in ac:
+                    ac.append(v)
+            else:
+                found.setdefault("refinement_notes", []).append(note_line)
+        found["acceptance_criteria"] = ac
+
+        if summary_append:
+            found["body"] = (
+                str(found.get("body") or "")
+                + f"\n\n## Refinement\n{summary_append.strip()}\n"
+            )
+        if note:
+            found.setdefault("refinement_notes", []).append(note)
+
+        body = str(found.get("body") or "")
+        if ac:
+            ac_block = "## Acceptance criteria\n" + "\n".join(f"- [ ] {a}" for a in ac) + "\n"
+            if "## Acceptance criteria" in body:
+                body = re.sub(
+                    r"## Acceptance criteria\n(?:- \[[ x]\].*\n)*",
+                    ac_block,
+                    body,
+                    count=1,
+                )
+            else:
+                body = body.replace("## Summary", ac_block + "\n## Summary", 1)
+            found["body"] = body
+
+        if mark_ready:
+            labs = [
+                l
+                for l in (found.get("labels") or [])
+                if l not in ("status:stub", "need:refinement")
+            ]
+            labs.append("status:ready-to-work")
+            found["labels"] = labs
+        found["updated_at"] = _now()
+        result = dict(found)
+    return {"ok": True, "draft": result}
 
 
 def list_stubs(
@@ -590,6 +973,47 @@ def get_stub(draft_id: str, *, base_dir: Path | None = None) -> dict[str, Any] |
     return None
 
 
+def _link_draft_row_to_created(
+    path: Path,
+    store_id: str,
+    number: Any,
+    url: Any,
+) -> dict[str, Any]:
+    """Persist ``created`` for ``store_id`` (idempotent when already linked to same number)."""
+    with locked_json(path, missing_factory=_empty_store) as data:
+        row = _find_draft_row(data, store_id)
+        if not row:
+            return {"ok": False, "error": f"draft not found: {store_id}"}
+        cur = str(row.get("status") or STUB_DRAFT_MACHINE.initial)
+        meta = row.setdefault("metadata", {})
+        if cur == "created":
+            if row.get("github_number") == number:
+                _clear_pending_create_tracking(meta)
+                row["updated_at"] = _now()
+            else:
+                return {
+                    "ok": False,
+                    "error": (
+                        "draft already linked to a different GitHub issue number"
+                    ),
+                }
+        else:
+            try:
+                row["status"] = stub_draft_transition(cur, "create_ok")
+            except IllegalTransition as exc:
+                if row.get("github_number") == number:
+                    _clear_pending_create_tracking(meta)
+                    row["updated_at"] = _now()
+                else:
+                    return {"ok": False, "error": str(exc)}
+            else:
+                row["github_number"] = number
+                row["github_url"] = url
+                _clear_pending_create_tracking(meta)
+                row["updated_at"] = _now()
+    return {"ok": True, "number": number, "url": url, "status": "created"}
+
+
 def create_stub_issue(
     draft_id: str | None = None,
     *,
@@ -605,6 +1029,28 @@ def create_stub_issue(
 
     #634: hydrate remaining from durable budget when use_live_budget; block if est exceeds remaining.
     """
+    store_id = str((draft or {}).get("id") or draft_id or "")
+    if not store_id and draft_id:
+        store_id = draft_id
+    path = _store_path(base_dir)
+
+    if not dry_run and store_id:
+        with locked_json(path, missing_factory=_empty_store) as data:
+            row = _find_draft_row(data, store_id)
+            if row and str(row.get("status") or "") == "created":
+                return {
+                    "ok": True,
+                    "dry_run": False,
+                    "title": str(row.get("title") or ""),
+                    "body": str(row.get("body") or ""),
+                    "labels": list(row.get("labels") or []),
+                    "repo": resolve_repo(repo),
+                    "draft_id": row.get("id"),
+                    "number": row.get("github_number"),
+                    "url": row.get("github_url"),
+                    "status": "created",
+                }
+
     found = draft
     if draft_id and not found:
         found = get_stub(draft_id, base_dir=base_dir)
@@ -682,39 +1128,302 @@ def create_stub_issue(
         return payload
 
     gh = client or GhClient()
+    store_id = str(found.get("id") or store_id or "")
+    if not store_id:
+        return {"ok": False, "error": "draft id required", "dry_run": False}
+
+    def _persist_created(number: Any, url: Any, *, resumed: bool) -> dict[str, Any]:
+        linked = _link_draft_row_to_created(path, store_id, number, url)
+        if not linked.get("ok"):
+            out = dict(linked)
+            out["dry_run"] = False
+            return out
+        notes = list(payload.get("notes") or [])
+        if resumed:
+            notes.append("create resumed: linked existing GitHub issue by draft id")
+        out = dict(payload)
+        out["notes"] = notes
+        out.update({"number": number, "url": url, "status": "created"})
+        if resumed:
+            out["resumed"] = True
+        return _charge(out)
+
+    create_owner = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    post_title = title
+    post_body = body
+    post_labels = labels
+    pending_create_at: str | None = None
+    with locked_json(path, missing_factory=_empty_store) as data:
+        row = _find_draft_row(data, store_id)
+        if not row:
+            return {"ok": False, "error": f"draft not found: {store_id}", "dry_run": False}
+        status = str(row.get("status") or STUB_DRAFT_MACHINE.initial)
+        if status == "created":
+            payload.update(
+                {
+                    "number": row.get("github_number"),
+                    "url": row.get("github_url"),
+                    "status": "created",
+                }
+            )
+            return payload
+        meta = row.setdefault("metadata", {})
+        if status != "pending_create":
+            _ensure_body_has_draft_id(row)
+            cur = status
+            meta["pending_create_from"] = cur
+            try:
+                row["status"] = stub_draft_transition(cur, "begin_create")
+            except IllegalTransition as exc:
+                return {"ok": False, "error": str(exc), "dry_run": False, "draft_id": store_id}
+            row["updated_at"] = _now()
+        if _lease_held_by_other(meta, create_owner):
+            return {
+                "ok": False,
+                "error": "create lease held by another worker; retry after lease expires",
+                "dry_run": False,
+                "draft_id": store_id,
+                "status": "pending_create",
+            }
+        pending_create_at = _stamp_pending_create_lease(row, create_owner)
+        post_title = str(row.get("title") or title)
+        post_body = str(row.get("body") or body)
+        post_labels = list(row.get("labels") or labels)
+
+    existing, list_err = _find_existing_issue_for_draft(
+        gh,
+        target,
+        store_id,
+        pending_create_at,
+        post_labels,
+    )
+    if list_err:
+        _release_create_lease_if_owner(path, store_id, create_owner)
+        capped = list_err == _RESUME_LIST_CAP_ERROR
+        return {
+            "ok": False,
+            "error": (
+                f"create resume list failed: {list_err}"
+                if not capped
+                else list_err
+            ),
+            "dry_run": False,
+            "draft_id": store_id,
+            "status": "pending_create",
+            "list_capped": capped,
+        }
+    if existing:
+        number = existing.get("number")
+        if not isinstance(number, int):
+            return {
+                "ok": False,
+                "error": "matched issue missing integer number",
+                "dry_run": False,
+                "draft_id": store_id,
+                "status": "pending_create",
+            }
+        return _persist_created(
+            number,
+            existing.get("html_url"),
+            resumed=True,
+        )
+
     fields: dict[str, Any] = {
-        "title": title,
-        "body": body,
-        "labels": labels,
+        "title": post_title,
+        "body": post_body,
+        "labels": post_labels,
     }
     if milestone_num is not None:
         fields["milestone"] = milestone_num
-    try:
-        created = gh.api(f"repos/{target}/issues", method="POST", fields=fields)
-        if not isinstance(created, dict):
-            return {"ok": False, "error": "unexpected API response", "dry_run": False}
-        number = created.get("number")
-        url = created.get("html_url")
-        # Update local draft
-        data = _load(base_dir)
-        for d in data["drafts"]:
-            if d.get("id") == found.get("id"):
-                d["status"] = "created"
-                d["github_number"] = number
-                d["github_url"] = url
-                d["updated_at"] = _now()
-                break
-        _save(data, base_dir)
-        payload.update(
-            {
-                "number": number,
-                "url": url,
-                "status": "created",
+    post_errors: list[BaseException] = []
+
+    def _fail_post(exc: BaseException | None, *, message: str | None = None) -> dict[str, Any]:
+        err_text = message or (str(exc) if exc is not None else "create failed")
+        if exc is not None:
+            post_errors.append(exc)
+        ambiguous = exc is None or _is_ambiguous_create_error(exc)
+        if message and exc is None:
+            ambiguous = True
+        pending_at_lookup = pending_create_at
+        labels_lookup = list(post_labels)
+        do_rollback = False
+        ambiguous_prior = False
+        with locked_json(path, missing_factory=_empty_store) as data:
+            row = _find_draft_row(data, store_id)
+            if row:
+                meta = row.setdefault("metadata", {})
+                if ambiguous:
+                    meta[_CREATE_AMBIGUOUS_META] = True
+                ambiguous_prior = bool(meta.get(_CREATE_AMBIGUOUS_META))
+                pending_at_lookup = str(meta.get("pending_create_at") or pending_at_lookup or "")
+                labels_lookup = list(row.get("labels") or labels_lookup)
+                if exc is not None and _should_rollback_after_create_attempts(
+                    post_errors, ambiguous_prior=ambiguous_prior
+                ):
+                    do_rollback = True
+                    if str(row.get("status") or "") == "pending_create":
+                        prev = str(meta.get("pending_create_from") or "draft")
+                        try:
+                            row["status"] = stub_draft_transition(
+                                "pending_create", _create_failed_event(prev)
+                            )
+                        except IllegalTransition:
+                            row["status"] = "draft"
+                        _clear_pending_create_tracking(meta)
+                elif str(meta.get("pending_create_owner") or "") == create_owner:
+                    _clear_create_lease(meta)
+                row["updated_at"] = _now()
+        if do_rollback:
+            return {"ok": False, "error": err_text, "dry_run": False, "draft_id": store_id}
+        if ambiguous_prior:
+            existing_retry, list_retry_err = _find_existing_issue_for_draft(
+                gh,
+                target,
+                store_id,
+                pending_at_lookup or None,
+                labels_lookup,
+            )
+            if list_retry_err:
+                return {
+                    "ok": False,
+                    "error": f"{err_text}; list re-check failed: {list_retry_err}",
+                    "dry_run": False,
+                    "draft_id": store_id,
+                    "status": "pending_create",
+                }
+            if existing_retry:
+                number = existing_retry.get("number")
+                if isinstance(number, int):
+                    return _persist_created(
+                        number,
+                        existing_retry.get("html_url"),
+                        resumed=True,
+                    )
+            return {
+                "ok": False,
+                "error": f"{err_text}; {_ABANDON_FORCE_HINT}",
+                "dry_run": False,
+                "draft_id": store_id,
+                "status": "pending_create",
+                "needs_force_abandon": True,
             }
+        return {
+            "ok": False,
+            "error": err_text,
+            "dry_run": False,
+            "draft_id": store_id,
+            "status": "pending_create",
+        }
+
+    try:
+        created = gh.api(
+            f"repos/{target}/issues",
+            method="POST",
+            fields=fields,
+            retries=1,
+            timeout=float(_CREATE_POST_TIMEOUT_SEC),
         )
-        return _charge(payload)
+        if not isinstance(created, dict) or not created:
+            return _fail_post(None, message="empty or non-object API response")
+        number = created.get("number")
+        if not isinstance(number, int):
+            return _fail_post(None, message="API response missing integer issue number")
+        url = created.get("html_url")
+        return _persist_created(number, url, resumed=False)
     except Exception as exc:
-        return {"ok": False, "error": str(exc), "dry_run": False, "draft_id": found.get("id")}
+        return _fail_post(exc)
+
+
+def abandon_stub_create(
+    draft_id: str,
+    *,
+    base_dir: Path | None = None,
+    client: GhClient | None = None,
+    repo: str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Abandon ``pending_create`` after GitHub list resume, or link if issue already exists."""
+    path = _store_path(base_dir)
+    pending_at: str | None = None
+    labels: list[str] = []
+    ambiguous = False
+    prev = "draft"
+    with locked_json(path, missing_factory=_empty_store) as data:
+        row = _find_draft_row(data, draft_id)
+        if not row:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        if str(row.get("status") or "") != "pending_create":
+            return {
+                "ok": False,
+                "error": f"draft not pending_create: {row.get('status')}",
+            }
+        meta = row.setdefault("metadata", {})
+        pending_at = meta.get("pending_create_at")
+        labels = list(row.get("labels") or [])
+        ambiguous = bool(meta.get(_CREATE_AMBIGUOUS_META))
+        prev = str(meta.get("pending_create_from") or "draft")
+
+    target = resolve_repo(repo)
+    gh = client or GhClient()
+    existing, list_err = _find_existing_issue_for_draft(
+        gh,
+        target,
+        draft_id,
+        str(pending_at) if pending_at else None,
+        labels,
+    )
+    if list_err:
+        return {"ok": False, "error": f"abandon pre-check list failed: {list_err}"}
+    if existing:
+        number = existing.get("number")
+        if not isinstance(number, int):
+            return {"ok": False, "error": "matched issue missing integer number"}
+        linked = _link_draft_row_to_created(
+            path,
+            draft_id,
+            number,
+            existing.get("html_url"),
+        )
+        if not linked.get("ok"):
+            return linked
+        return {
+            "ok": True,
+            "draft_id": draft_id,
+            "status": "created",
+            "number": number,
+            "url": existing.get("html_url"),
+            "resumed": True,
+        }
+
+    if ambiguous and not force:
+        return {
+            "ok": False,
+            "error": _ABANDON_FORCE_HINT,
+            "needs_force_abandon": True,
+            "draft_id": draft_id,
+            "status": "pending_create",
+        }
+
+    with locked_json(path, missing_factory=_empty_store) as data:
+        row = _find_draft_row(data, draft_id)
+        if not row:
+            return {"ok": False, "error": f"draft not found: {draft_id}"}
+        if str(row.get("status") or "") != "pending_create":
+            return {
+                "ok": False,
+                "error": f"draft not pending_create: {row.get('status')}",
+            }
+        try:
+            row["status"] = stub_draft_transition(
+                "pending_create", _create_failed_event(prev)
+            )
+        except IllegalTransition as exc:
+            return {"ok": False, "error": str(exc)}
+        meta = row.setdefault("metadata", {})
+        _clear_create_lease(meta)
+        row["updated_at"] = _now()
+        result = dict(row)
+    return {"ok": True, "draft": result, "status": result.get("status")}
 
 
 def author_and_create(
