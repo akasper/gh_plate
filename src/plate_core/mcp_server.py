@@ -1333,6 +1333,7 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
             payload = unblock_bug_loop(
                 str(args.get("run_id") or args.get("id") or ""),
                 note=str(args.get("note") or ""),
+                force=bool(args.get("force") or False),
             )
         elif name == "plate_bug_loop_update":
             payload = update_bug_loop(
@@ -1411,6 +1412,7 @@ def _handle_tools_call(req_id: object, params: dict) -> None:
             payload = unblock_feature_loop(
                 str(args.get("run_id") or args.get("id") or ""),
                 note=str(args.get("note") or ""),
+                force=bool(args.get("force") or False),
             )
         elif name == "plate_feature_loop_update":
             payload = update_feature_loop(
@@ -4092,13 +4094,14 @@ def run() -> None:
                             },
                             {
                                 "name": "plate_bug_loop_unblock",
-                                "description": "Unblock a budget-blocked bug loop run (blocked→active) (#1388).",
+                                "description": "Unblock a budget-blocked bug loop run after budget re-check (#1388).",
                                 "inputSchema": {
                                     "type": "object",
                                     "properties": {
                                         "run_id": {"type": "string"},
                                         "id": {"type": "string"},
                                         "note": {"type": "string"},
+                                        "force": {"type": "boolean"},
                                     },
                                     "required": ["run_id"],
                                 },
@@ -4235,12 +4238,14 @@ def run() -> None:
                             },
                             {
                                 "name": "plate_feature_loop_unblock",
-                                "description": "Unblock a budget-blocked Feature loop run (blocked→active) (#1388).",
+                                "description": "Unblock a budget-blocked Feature loop run after budget re-check (#1388).",
                                 "inputSchema": {
                                     "type": "object",
                                     "properties": {
                                         "run_id": {"type": "string"},
+                                        "id": {"type": "string"},
                                         "note": {"type": "string"},
+                                        "force": {"type": "boolean"},
                                     },
                                     "required": ["run_id"],
                                 },

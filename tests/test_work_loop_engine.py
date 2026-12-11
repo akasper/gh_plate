@@ -19,6 +19,8 @@ from plate_core.bug_loop import (
     update_bug_loop,
 )
 from plate_core.cli import main
+from plate_core.mcp_server import _handle_tools_call
+from plate_core.checkpoint import decide_checkpoint
 from plate_core.feature_loop import (
     advance_feature_loop,
     cancel_feature_loop,
@@ -279,7 +281,7 @@ class TestUpdateGuards(unittest.TestCase):
         self.assertEqual(r["run"]["status"], "blocked")
         active = update_bug_loop(rid, status="active", base_dir=self.base)
         self.assertFalse(active["ok"])
-        un = unblock_bug_loop(rid, base_dir=self.base)
+        un = unblock_bug_loop(rid, base_dir=self.base, force=True, use_live_budget=False)
         self.assertTrue(un["ok"])
 
     def test_update_rewind_is_allowed(self):
@@ -298,6 +300,67 @@ class TestUpdateGuards(unittest.TestCase):
         self.assertEqual(adv["to_stage"], "plan")
         back = update_feature_loop(rid, stage="estimate_cost", base_dir=self.base)
         self.assertTrue(back["ok"])
+
+    def test_rewind_after_approval_requires_fresh_checkpoint_bug(self):
+        r = start_bug_loop(
+            bug_number=30,
+            bug_title="rewind cp",
+            risk="high",
+            labels=["Bug", "need:human-review"],
+            pr_number=5,
+            use_live_budget=False,
+            base_dir=self.base,
+            record_ledger=False,
+        )
+        rid = r["run"]["id"]
+        out = advance_bug_loop(rid, base_dir=self.base)
+        self.assertEqual(out["to_stage"], "human_checkpoint")
+        cid = out.get("checkpoint_id") or out["run"]["checkpoint_id"]
+        decide_checkpoint(cid, "approve", decided_by="test", base_dir=self.base / "checkpoints")
+        out2 = advance_bug_loop(rid, base_dir=self.base)
+        self.assertEqual(out2["to_stage"], "merge_eligible")
+        old_cid = cid
+        rew = update_bug_loop(rid, stage="implement_fix", base_dir=self.base)
+        self.assertTrue(rew["ok"])
+        self.assertIsNone(rew["run"].get("checkpoint_id"))
+        for _ in range(10):
+            adv = advance_bug_loop(rid, base_dir=self.base)
+            if adv.get("to_stage") == "human_checkpoint":
+                break
+        blocked = advance_bug_loop(rid, base_dir=self.base)
+        self.assertFalse(blocked.get("advanced"))
+        new_cid = blocked["run"].get("checkpoint_id")
+        self.assertTrue(new_cid and str(new_cid).startswith("cp-"))
+        self.assertNotEqual(new_cid, old_cid)
+
+    def test_rewind_after_approval_requires_fresh_checkpoint_feature(self):
+        r = start_feature_loop(
+            feature_number=31,
+            feature_title="rewind cp",
+            risk="high",
+            labels=["Feature", "need:human-review"],
+            pr_number=5,
+            needs_media_approval=False,
+            use_live_budget=False,
+            base_dir=self.base,
+            record_ledger=False,
+        )
+        rid = r["run"]["id"]
+        out = advance_feature_loop(rid, base_dir=self.base)
+        self.assertEqual(out["to_stage"], "human_checkpoint")
+        cid = out.get("checkpoint_id") or out["run"]["checkpoint_id"]
+        decide_checkpoint(cid, "approve", decided_by="test", base_dir=self.base / "checkpoints")
+        out2 = advance_feature_loop(rid, base_dir=self.base)
+        self.assertEqual(out2["to_stage"], "merge_eligible")
+        rew = update_feature_loop(rid, stage="implement", base_dir=self.base)
+        self.assertTrue(rew["ok"])
+        self.assertIsNone(rew["run"].get("checkpoint_id"))
+        for _ in range(12):
+            adv = advance_feature_loop(rid, skip_media=True, base_dir=self.base)
+            if adv.get("to_stage") == "human_checkpoint":
+                break
+        blocked = advance_feature_loop(rid, base_dir=self.base)
+        self.assertFalse(blocked.get("advanced"))
 
 
 class TestLegacyRepair(unittest.TestCase):
@@ -328,6 +391,43 @@ class TestLegacyRepair(unittest.TestCase):
             self.assertEqual(run["stage"], "plan")
             self.assertEqual(run["status"], "cancelled")
 
+    def test_repair_preserves_done_status(self):
+        run = {
+            "id": "x",
+            "stage": "cancelled",
+            "status": "done",
+            "history": [{"stage": "done", "event": "advanced"}],
+        }
+        self.assertTrue(repair_legacy_run(run, BUG_STAGES))
+        self.assertEqual(run["status"], "done")
+        self.assertEqual(run["stage"], "done")
+
+    def test_list_does_not_persist_repair_on_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            loop_dir = Path(tmp) / "loops"
+            loop_dir.mkdir(parents=True)
+            raw = {
+                "version": 1,
+                "runs": [
+                    {
+                        "id": "bugloop-leg2",
+                        "bug_title": "t",
+                        "stage": "blocked",
+                        "status": "active",
+                        "history": [{"stage": "plan", "event": "started"}],
+                    }
+                ],
+            }
+            path = loop_dir / "runs.json"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            before = path.read_text(encoding="utf-8")
+            from plate_core.bug_loop import list_bug_loops
+
+            rows = list_bug_loops(status="all", base_dir=loop_dir)
+            self.assertEqual(rows[0]["stage"], "plan")
+            after = path.read_text(encoding="utf-8")
+            self.assertEqual(before, after)
+
 
 class TestBlockedUnblock(unittest.TestCase):
     def setUp(self):
@@ -352,7 +452,11 @@ class TestBlockedUnblock(unittest.TestCase):
         self.assertEqual(r["run"]["status"], "blocked")
         blocked_adv = advance_feature_loop(rid, base_dir=self.base)
         self.assertFalse(blocked_adv["ok"])
-        un = unblock_feature_loop(rid, base_dir=self.base)
+        fail_un = unblock_feature_loop(rid, base_dir=self.base, use_live_budget=False)
+        self.assertFalse(fail_un["ok"])
+        un = unblock_feature_loop(
+            rid, base_dir=self.base, force=True, use_live_budget=False, record_ledger=False
+        )
         self.assertTrue(un["ok"])
         self.assertEqual(un["run"]["status"], "active")
         adv = advance_feature_loop(
@@ -377,9 +481,39 @@ class TestBlockedUnblock(unittest.TestCase):
         )
         rid = r["run"]["id"]
         self.assertEqual(r["run"]["status"], "blocked")
-        out = unblock_bug_loop(rid, base_dir=self.base)
+        out = unblock_bug_loop(
+            rid, base_dir=self.base, force=True, use_live_budget=False, record_ledger=False
+        )
         self.assertTrue(out["ok"])
         self.assertEqual(out["run"]["status"], "active")
+
+
+class TestMcpUnblock(unittest.TestCase):
+    @patch("plate_core.mcp_server._write")
+    def test_plate_bug_loop_unblock_mcp(self, mock_write):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = os.getcwd()
+            self.addCleanup(os.chdir, old)
+            os.chdir(root)
+            started = start_bug_loop(
+                bug_number=40,
+                size="trivial",
+                budget_remaining=1,
+                use_live_budget=False,
+                record_ledger=False,
+            )
+            rid = started["run"]["id"]
+            _handle_tools_call(
+                9001,
+                {
+                    "name": "plate_bug_loop_unblock",
+                    "arguments": {"run_id": rid, "force": True, "note": "mcp"},
+                },
+            )
+            payload = json.loads(mock_write.call_args[0][0]["result"]["content"][0]["text"])
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["run"]["status"], "active")
 
 
 class TestCliCancelJson(unittest.TestCase):
@@ -453,7 +587,7 @@ class TestCliCancelJson(unittest.TestCase):
                 bug_number=22,
                 bug_title="cli unblock",
                 size="large",
-                budget_remaining=1,
+                budget_remaining=50,
                 use_live_budget=False,
                 base_dir=loop_dir,
                 record_ledger=False,
@@ -465,7 +599,7 @@ class TestCliCancelJson(unittest.TestCase):
             os.chdir(root)
             out = io.StringIO()
             with redirect_stdout(out):
-                code = main(["bug-loop", "--unblock", rid, "--json"])
+                code = main(["bug-loop", "--unblock", rid, "--force", "--json"])
             payload = json.loads(out.getvalue().strip())
             self.assertEqual(code, 0)
             self.assertTrue(payload["ok"])
@@ -480,7 +614,7 @@ class TestCliCancelJson(unittest.TestCase):
                 feature_number=23,
                 feature_title="cli unblock",
                 size="large",
-                budget_remaining=1,
+                budget_remaining=50,
                 use_live_budget=False,
                 base_dir=loop_dir,
                 record_ledger=False,
@@ -492,7 +626,7 @@ class TestCliCancelJson(unittest.TestCase):
             os.chdir(root)
             out = io.StringIO()
             with redirect_stdout(out):
-                code = main(["feature-loop", "--unblock", rid, "--json"])
+                code = main(["feature-loop", "--unblock", rid, "--force", "--json"])
             payload = json.loads(out.getvalue().strip())
             self.assertEqual(code, 0)
             self.assertTrue(payload["ok"])

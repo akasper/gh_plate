@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .state_store import IllegalTransition, Machine, assert_terminal_states_have_no_outgoing
@@ -205,6 +206,31 @@ def validate_update_stage(
     )
 
 
+def apply_rewind_checkpoint_invalidation(
+    run: dict[str, Any],
+    *,
+    from_stage: str,
+    to_stage: str,
+    stages: tuple[StageDef, ...],
+) -> str | None:
+    """Drop stale #648 approval when rewinding to human_checkpoint or earlier."""
+    names = stage_names(stages)
+    if "human_checkpoint" not in names:
+        return None
+    idx_cur = names.index(from_stage)
+    idx_new = names.index(to_stage)
+    if idx_new >= idx_cur:
+        return None
+    hc_idx = names.index("human_checkpoint")
+    if idx_new > hc_idx:
+        return None
+    if not run.get("checkpoint_id") and not run.get("last_gate_checks"):
+        return None
+    cleared = run.pop("checkpoint_id", None)
+    run.pop("last_gate_checks", None)
+    return str(cleared) if cleared else "gate_checks"
+
+
 def repair_legacy_run(run: dict[str, Any], stages: tuple[StageDef, ...]) -> bool:
     """Map legacy status values stored in ``stage`` to a valid pipeline stage."""
     stage = str(run.get("stage") or "")
@@ -218,13 +244,19 @@ def repair_legacy_run(run: dict[str, Any], stages: tuple[StageDef, ...]) -> bool
         if cand in valid and cand not in LEGACY_STATUS_STAGE_NAMES:
             recovered = cand
             break
-    if stage == "cancelled":
-        run["status"] = "cancelled"
-    elif stage == "blocked" and str(run.get("status") or "") not in TERMINAL_STATUSES:
-        run["status"] = run.get("status") or "blocked"
-    run["stage"] = recovered
+    current_status = str(run.get("status") or "active")
+    if current_status == "done":
+        run["stage"] = "done"
+    else:
+        if stage == "cancelled" and current_status not in TERMINAL_STATUSES:
+            run["status"] = "cancelled"
+        elif stage == "blocked" and current_status not in TERMINAL_STATUSES:
+            if current_status in ("", "active"):
+                run["status"] = "blocked"
+        run["stage"] = recovered
+    repaired_stage = str(run.get("stage") or recovered)
     run.setdefault("notes", []).append(
-        f"repaired legacy stage {stage!r} -> {recovered!r}"
+        f"repaired legacy stage {stage!r} -> {repaired_stage!r}"
     )
     return True
 
@@ -276,6 +308,37 @@ def unblock_run(run: dict[str, Any]) -> None:
     if st != "blocked":
         raise RunNotBlocked(rid, st)
     run["status"] = RUN_STATUS_MACHINE.next(st, "unblock")
+
+
+def budget_still_blocks_run(
+    run: dict[str, Any],
+    *,
+    budget_base_dir: Path | None,
+    use_live_budget: bool,
+) -> tuple[bool, str | None]:
+    """Re-evaluate #634 budget gate before unblocking a run that never started spend."""
+    est = int(run.get("cost_estimate_tokens") or 0)
+    meta = run.get("metadata") if isinstance(run.get("metadata"), dict) else {}
+    effective = meta.get("budget_remaining")
+    if use_live_budget:
+        try:
+            from .autonomy import durable_budget_surface_pause, get_budget_snapshot
+
+            snap = get_budget_snapshot(estimated_tokens=est, base_dir=budget_base_dir)
+            if snap.get("remaining_tokens") is not None:
+                effective = int(snap.get("remaining_tokens") or 0)
+            surface = durable_budget_surface_pause(snap)
+            if surface.get("pause") or snap.get("would_throttle"):
+                return True, str(
+                    surface.get("reason")
+                    or snap.get("gate_reason")
+                    or "blocked: live budget estimate gate"
+                )
+        except Exception:
+            pass
+    if effective is not None and est > int(effective):
+        return True, f"blocked: est {est} > budget remaining {effective}"
+    return False, None
 
 
 def _skip_flags(*, skip_checkpoint: bool, skip_media: bool) -> dict[str, bool]:
