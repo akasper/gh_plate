@@ -7,11 +7,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from plate_core.github_client import GhApiError
 from plate_core.state_store import IllegalTransition, locked_json
 from plate_core.stubs import (
     STUB_DRAFT_MACHINE,
     STUB_DRAFT_STATUS_DOC,
     _empty_store,
+    _issue_body_matches_draft,
     _search_issue_for_draft_resume,
     _store_path,
     author_stub,
@@ -398,7 +400,7 @@ class TestStubDraftStateMachine(unittest.TestCase):
         did = r["draft"]["id"]
         refine_stub(did, mark_ready=True, base_dir=self.base)
         mock = MagicMock()
-        mock.api.side_effect = RuntimeError("422 Validation Failed")
+        mock.api.side_effect = GhApiError("HTTP 422 Validation Failed")
         out = create_stub_issue(
             did,
             dry_run=False,
@@ -409,6 +411,61 @@ class TestStubDraftStateMachine(unittest.TestCase):
         )
         self.assertFalse(out.get("ok"))
         self.assertEqual(list_stubs(status="ready", base_dir=self.base)[0]["status"], "ready")
+
+    def test_post_ambiguous_failure_keeps_pending_create(self):
+        r = author_stub("x", issue_type="Feature", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        mock = MagicMock()
+        mock.api.side_effect = GhApiError("HTTP 503 Service Unavailable")
+        out = create_stub_issue(
+            did,
+            dry_run=False,
+            client=mock,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        self.assertFalse(out.get("ok"))
+        self.assertEqual(out.get("status"), "pending_create")
+        self.assertEqual(
+            list_stubs(status="pending_create", base_dir=self.base)[0]["status"],
+            "pending_create",
+        )
+
+    def test_post_timeout_keeps_pending_for_resume(self):
+        r = author_stub("x", base_dir=self.base, use_live_budget=False)
+        did = r["draft"]["id"]
+        mock = MagicMock()
+        mock.api.side_effect = GhApiError("connection timeout after POST")
+        create_stub_issue(
+            did,
+            dry_run=False,
+            client=mock,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        self.assertEqual(
+            list_stubs(status="pending_create", base_dir=self.base)[0]["status"],
+            "pending_create",
+        )
+
+    def test_resume_requires_exact_marker_id(self):
+        did = "stub-exactid01"
+        wrong = render_stub_marker({"id": "stub-other", "status": "stub"})
+        right = render_stub_marker({"id": did, "status": "stub"})
+        self.assertFalse(
+            _issue_body_matches_draft(
+                {"body": f"quoted below:\n{wrong}\n"},
+                did,
+            )
+        )
+        self.assertTrue(
+            _issue_body_matches_draft(
+                {"body": f"{wrong}\n{right}"},
+                did,
+            )
+        )
 
 
 if __name__ == "__main__":

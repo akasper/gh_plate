@@ -175,6 +175,24 @@ def _find_draft_row(
     return None
 
 
+_CREATE_DEFINITE_ROLLBACK_HTTP = frozenset({400, 401, 403, 404, 410, 422})
+
+
+def _http_status_from_api_error(exc: BaseException) -> int | None:
+    msg = str(exc)
+    for pat in (r"\bHTTP\s+(\d{3})\b", r"\bgh:\s*HTTP\s+(\d{3})\b"):
+        m = re.search(pat, msg, re.I)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _should_rollback_pending_create(exc: BaseException) -> bool:
+    """True only for definite client errors where GitHub did not create the issue."""
+    code = _http_status_from_api_error(exc)
+    return code in _CREATE_DEFINITE_ROLLBACK_HTTP if code is not None else False
+
+
 def _create_failed_event(from_status: str) -> str:
     if from_status == "ready":
         return "create_failed_to_ready"
@@ -183,24 +201,35 @@ def _create_failed_event(from_status: str) -> str:
     return "create_failed_to_draft"
 
 
-def _stub_marker_payload(body: str) -> dict[str, Any] | None:
+def _iter_stub_marker_payloads(body: str) -> list[dict[str, Any]]:
+    """Parse every PLATE-STUB marker block in ``body`` (issues may quote several)."""
     if MARKER_BEGIN not in body or MARKER_END not in body:
-        return None
-    start = body.index(MARKER_BEGIN) + len(MARKER_BEGIN)
-    end = body.index(MARKER_END, start)
-    chunk = body[start:end].strip()
-    if not chunk:
-        return None
-    try:
-        parsed = json.loads(chunk)
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
+        return []
+    pattern = re.escape(MARKER_BEGIN) + r"(.*?)" + re.escape(MARKER_END)
+    payloads: list[dict[str, Any]] = []
+    for chunk in re.findall(pattern, body, flags=re.DOTALL):
+        text = chunk.strip()
+        if not text:
+            continue
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            payloads.append(parsed)
+    return payloads
+
+
+def _stub_marker_payload(body: str) -> dict[str, Any] | None:
+    blocks = _iter_stub_marker_payloads(body)
+    return blocks[0] if blocks else None
 
 
 def _issue_body_matches_draft(issue: dict[str, Any], draft_id: str) -> bool:
-    payload = _stub_marker_payload(str(issue.get("body") or ""))
-    return bool(payload and str(payload.get("id") or "") == draft_id)
+    for payload in _iter_stub_marker_payloads(str(issue.get("body") or "")):
+        if str(payload.get("id") or "") == draft_id:
+            return True
+    return False
 
 
 def _ensure_body_has_draft_id(row: dict[str, Any]) -> None:
@@ -238,6 +267,10 @@ def _search_issue_for_draft_resume(
     """Search GitHub for an open issue whose PLATE-STUB marker matches ``draft_id``.
 
     Returns ``(issue, error)``. ``error`` is set when the search API fails (resume must not POST).
+
+    Resume caveats: GitHub issue search can lag immediately after POST (index may miss a
+    just-created issue). ``is:open`` excludes issues closed before resume, so a closed
+    duplicate is not linked here.
     """
     q = f"repo:{target} is:issue is:open in:body {draft_id}"
     encoded = quote_plus(q)
@@ -908,7 +941,9 @@ def create_stub_issue(
         return _charge(out)
 
     resuming = False
+    post_title = title
     post_body = body
+    post_labels = labels
     with locked_json(path, missing_factory=_empty_store) as data:
         row = _find_draft_row(data, store_id)
         if not row:
@@ -926,7 +961,6 @@ def create_stub_issue(
         resuming = status == "pending_create"
         if not resuming:
             _ensure_body_has_draft_id(row)
-            post_body = str(row.get("body") or body)
             cur = status
             meta = row.setdefault("metadata", {})
             meta["pending_create_from"] = cur
@@ -935,6 +969,9 @@ def create_stub_issue(
             except IllegalTransition as exc:
                 return {"ok": False, "error": str(exc), "dry_run": False, "draft_id": store_id}
             row["updated_at"] = _now()
+        post_title = str(row.get("title") or title)
+        post_body = str(row.get("body") or body)
+        post_labels = list(row.get("labels") or labels)
 
     if resuming:
         existing, search_err = _search_issue_for_draft_resume(gh, target, store_id)
@@ -954,23 +991,36 @@ def create_stub_issue(
             )
 
     fields: dict[str, Any] = {
-        "title": title,
+        "title": post_title,
         "body": post_body,
-        "labels": labels,
+        "labels": post_labels,
     }
     if milestone_num is not None:
         fields["milestone"] = milestone_num
     try:
         created = gh.api(f"repos/{target}/issues", method="POST", fields=fields)
         if not isinstance(created, dict):
-            _rollback_pending_create(path, store_id)
-            return {"ok": False, "error": "unexpected API response", "dry_run": False}
+            return {
+                "ok": False,
+                "error": "unexpected API response",
+                "dry_run": False,
+                "draft_id": store_id,
+                "status": "pending_create",
+            }
         number = created.get("number")
         url = created.get("html_url")
         return _persist_created(number, url, resumed=False)
     except Exception as exc:
-        _rollback_pending_create(path, store_id)
-        return {"ok": False, "error": str(exc), "dry_run": False, "draft_id": store_id}
+        if _should_rollback_pending_create(exc):
+            _rollback_pending_create(path, store_id)
+            return {"ok": False, "error": str(exc), "dry_run": False, "draft_id": store_id}
+        return {
+            "ok": False,
+            "error": str(exc),
+            "dry_run": False,
+            "draft_id": store_id,
+            "status": "pending_create",
+        }
 
 
 def _rollback_pending_create(path: Path, store_id: str) -> None:
