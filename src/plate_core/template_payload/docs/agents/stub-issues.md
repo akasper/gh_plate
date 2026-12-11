@@ -20,6 +20,20 @@ Stubs are a normal and encouraged part of the workflow. They let the project mai
 - The `status:stub` label (see `.github/labels.yml`) can be used to explicitly signal that an issue is intentionally in stub state. (The `status:blocked` and `status:ready-to-work` labels serve related but distinct planning-state purposes.)
 - During interactive planning flows (e.g. `plate_plan_epic`), child issues are often created as stubs carrying the `need:refinement` label. The `need:refinement` semantics (deferred gates for full AC and fragments) remain valid for these planning-time stubs.
 
+### Local stub draft states (#1395)
+
+Autonomous `plate_stub_*` flows persist drafts under `.agentic/stubs/drafts.json` with an explicit lifecycle status:
+
+| Status | Meaning |
+|---|---|
+| `draft` | New local stub (initial) |
+| `refining` | Q&A / acceptance-criteria refinement in progress |
+| `ready` | Marked ready-to-work on the local draft (label changes are local until create) |
+| `pending_create` | GitHub create in flight; written before POST so retries can resume without duplicate issues |
+| `created` | Terminal — linked to a GitHub issue number and URL |
+
+The stubs feed surfaces `draft`, `refining`, and `pending_create` only. After `created`, `refine_stub` calls that would change GitHub labels (for example `mark_ready`) are rejected.
+
 ### Agent and Human Guidance
 - When a user asks to "create a stub for X", "stub this out", or "make a placeholder issue", create the issue with the appropriate type label(s), link it to the relevant Epic/milestone where applicable, and leave the body with only the detail that is currently known. Do not over-specify.
 - Stubs can (and should) be referenced from other issues, Epics, design docs, or agent sessions.

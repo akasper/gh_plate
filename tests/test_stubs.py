@@ -7,13 +7,20 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from plate_core.state_store import IllegalTransition, locked_json
 from plate_core.stubs import (
+    STUB_DRAFT_MACHINE,
+    STUB_DRAFT_STATUS_DOC,
+    _empty_store,
+    _store_path,
     author_stub,
     create_stub_issue,
     detect_issue_type,
     estimate_stub_cost,
     list_stubs,
     refine_stub,
+    stub_draft_reachable_states,
+    stub_draft_transition,
     stubs_feed_items,
 )
 
@@ -189,7 +196,12 @@ class TestAuthorRefine(unittest.TestCase):
         )
         self.assertTrue(c["ok"])
         self.assertEqual(c["number"], 99)
-        mock.api.assert_called_once()
+        post_calls = [
+            c
+            for c in mock.api.call_args_list
+            if c.kwargs.get("method") == "POST"
+        ]
+        self.assertEqual(len(post_calls), 1)
         updated = list_stubs(status="created", base_dir=self.base)
         self.assertEqual(len(updated), 1)
         self.assertEqual(updated[0]["github_number"], 99)
@@ -233,6 +245,127 @@ class TestAuthorRefine(unittest.TestCase):
         )
         self.assertFalse(c_block["ok"])
         self.assertTrue(c_block.get("blocked"))
+
+
+class TestStubDraftStateMachine(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.base = Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_no_phantom_states(self):
+        documented = set(STUB_DRAFT_STATUS_DOC.split(" | "))
+        self.assertEqual(documented, set(STUB_DRAFT_MACHINE.states))
+        self.assertEqual(documented, stub_draft_reachable_states())
+        assigned_targets = {
+            to_state for (_f, _e), to_state in STUB_DRAFT_MACHINE.table.items()
+        }
+        assigned_targets.add(STUB_DRAFT_MACHINE.initial)
+        self.assertEqual(documented, assigned_targets)
+
+    def test_transitions_table(self):
+        with self.assertRaises(IllegalTransition):
+            stub_draft_transition("created", "refine")
+        with self.assertRaises(IllegalTransition):
+            stub_draft_transition("refining", "begin_create")
+        with self.assertRaises(IllegalTransition):
+            stub_draft_transition("ready", "refine")
+
+        r = author_stub(
+            "Add feed ranking",
+            issue_type="Feature",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        did = r["draft"]["id"]
+        path = _store_path(self.base)
+        with locked_json(path, missing_factory=_empty_store) as data:
+            row = next(d for d in data["drafts"] if d["id"] == did)
+            row["status"] = "created"
+            row["github_number"] = 1
+            row["github_url"] = "https://example.com/1"
+        bad = refine_stub(did, note="nope", base_dir=self.base)
+        self.assertFalse(bad.get("ok"))
+        self.assertIn("created", bad.get("error") or "")
+
+    def test_mark_ready_after_create_rejected(self):
+        r = author_stub(
+            "Broken login",
+            issue_type="Bug",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        did = r["draft"]["id"]
+        mock = MagicMock()
+        mock.api.return_value = {"number": 42, "html_url": "https://example.com/42"}
+        create_stub_issue(
+            did,
+            dry_run=False,
+            client=mock,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        before = list_stubs(status="created", base_dir=self.base)[0]["labels"]
+        out = refine_stub(did, mark_ready=True, base_dir=self.base)
+        self.assertFalse(out.get("ok"))
+        self.assertIn("mark ready", (out.get("error") or "").lower())
+        after = list_stubs(status="created", base_dir=self.base)[0]["labels"]
+        self.assertEqual(before, after)
+
+    def test_create_crash_resume(self):
+        r = author_stub(
+            "design wireframes for feed",
+            issue_type="Design",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        did = r["draft"]["id"]
+        title = r["draft"]["title"]
+        path = _store_path(self.base)
+        with locked_json(path, missing_factory=_empty_store) as data:
+            row = next(d for d in data["drafts"] if d["id"] == did)
+            row["status"] = "pending_create"
+
+        mock = MagicMock()
+
+        def _api(url, method="GET", fields=None):
+            if url.startswith("search/issues"):
+                return {
+                    "items": [
+                        {
+                            "title": title,
+                            "number": 77,
+                            "html_url": "https://example.com/77",
+                        }
+                    ]
+                }
+            if method == "POST":
+                raise AssertionError("POST must not run when issue already exists")
+            return {}
+
+        mock.api.side_effect = _api
+        c = create_stub_issue(
+            did,
+            dry_run=False,
+            client=mock,
+            repo="akasper/plate",
+            base_dir=self.base,
+            use_live_budget=False,
+        )
+        self.assertTrue(c.get("ok"), c)
+        self.assertEqual(c.get("number"), 77)
+        self.assertTrue(c.get("resumed"))
+        post_calls = [
+            cargs
+            for cargs in mock.api.call_args_list
+            if len(cargs[0]) > 1 and cargs[1].get("method") == "POST"
+        ]
+        self.assertEqual(post_calls, [])
+        updated = list_stubs(status="created", base_dir=self.base)
+        self.assertEqual(updated[0]["github_number"], 77)
 
 
 if __name__ == "__main__":

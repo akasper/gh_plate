@@ -1,0 +1,10 @@
+{
+  "slug": "1395-stub-draft-state-machine",
+  "change_type": "hardening",
+  "surface": "src/plate_core/stubs.py, tests/test_stubs.py, docs/agents/stub-issues.md",
+  "summary": "Explicit stub draft lifecycle state machine with locked drafts.json, pending_create crash-safe resume via GitHub title search, and rejection of post-create local label drift.",
+  "migration_impact": "No API break; create_stub_issue still defaults dry_run=true. Adopters relying on refine after create must adjust workflows.",
+  "agent_notes": "Uses state_store.Machine + locked_json for .agentic/stubs/drafts.json writers.",
+  "breaking": false,
+  "links": ["#1395", "#1383"]
+}
