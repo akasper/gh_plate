@@ -1,0 +1,10 @@
+{
+  "slug": "1392-planning-state-machine",
+  "change_type": "hardening",
+  "surface": "src/plate_core/planning.py, src/plate_core/epic_release_planning.py, tests/test_planning.py, tests/test_epic_release_planning.py",
+  "summary": "Explicit pending-plan state machine with shared transitions for planning and ER wrappers, canonical status aliases, crash-safe decided/ archive ordering with duplicate reconciliation, and approved vs materialized tracking.",
+  "migration_impact": "Legacy plan JSON aliases (pending, revised, empty status) rewrite to canonical values on load; duplicate pending+decided files with the same basename reconcile on read (newer pending beats stale decided). Resubmit is allowed only from revise_requested (not from pending_approval).",
+  "agent_notes": "Host records stub creation via record_pending_plan_materialization; PLATE_SESSION_STATE docs drift left to #1380.",
+  "breaking": false,
+  "links": ["#1392", "#1383"]
+}

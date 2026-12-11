@@ -17,6 +17,7 @@ __all__ = [
     "IllegalTransition",
     "CorruptStateError",
     "locked_json",
+    "file_lock",
     "atomic_write_json",
     "load_strict",
     "assert_terminal_states_have_no_outgoing",
@@ -193,6 +194,15 @@ def load_strict(path: Path | str) -> Any:
     except json.JSONDecodeError as exc:
         _mark_corrupt(target)
         raise CorruptStateError(f"corrupt JSON at {target}: {exc}") from exc
+
+
+@contextmanager
+def file_lock(path: Path | str) -> Iterator[None]:
+    """Exclusive lock adjacent to ``path`` without creating the target file."""
+    target = Path(path)
+    lock_path = target.with_suffix(target.suffix + ".lock")
+    with _lockfile(lock_path):
+        yield
 
 
 @contextmanager
