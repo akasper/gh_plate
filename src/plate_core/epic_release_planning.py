@@ -727,12 +727,12 @@ def build_er_plan_from_session(
     # Keep pending file payload in sync when saved
     from .planning import normalize_plan_status
 
+    from .planning import persist_plan_record
+
     if plan.get("path") and normalize_plan_status(plan.get("status")) == "pending_approval":
         plan["ask_user_question"] = approval_payload
         try:
-            Path(plan["path"]).write_text(
-                json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
+            plan = persist_plan_record(Path(plan["path"]), plan)
         except OSError:
             pass
     est_tokens = int(cost_est.get("estimated_tokens") or 0)
@@ -857,11 +857,11 @@ def resubmit_er_plan(
     # Prefer ER-shaped TUI after resubmit
     plan["ask_user_question"] = er_plan_ask_user_payload(plan)
     plan["approval_prompt"] = plan["ask_user_question"].get("question")
+    from .planning import persist_plan_record
+
     if plan.get("path"):
         try:
-            Path(plan["path"]).write_text(
-                json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
+            plan = persist_plan_record(Path(plan["path"]), plan)
         except OSError:
             pass
     out["plan"] = plan
@@ -918,11 +918,11 @@ def decide_er_plan(
         # Keep ER TUI on the still-pending plan
         plan["ask_user_question"] = er_plan_ask_user_payload(plan)
         plan["approval_prompt"] = plan["ask_user_question"].get("question")
+        from .planning import persist_plan_record
+
         if plan.get("path"):
             try:
-                Path(plan["path"]).write_text(
-                    json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-                )
+                plan = persist_plan_record(Path(plan["path"]), plan)
             except OSError:
                 pass
         out["plan"] = plan

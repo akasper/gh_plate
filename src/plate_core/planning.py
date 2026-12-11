@@ -19,10 +19,12 @@ from pathlib import Path
 from typing import Any
 
 from .state_store import (
+    CorruptStateError,
     IllegalTransition,
     Machine,
     assert_terminal_states_have_no_outgoing,
     atomic_write_json,
+    file_lock,
     load_strict,
     locked_json,
 )
@@ -65,6 +67,10 @@ PLAN_MACHINE = Machine(
 assert_terminal_states_have_no_outgoing(PLAN_MACHINE)
 
 ACTIONABLE_PLAN_STATUSES = frozenset({"pending_approval", "revise_requested"})
+
+
+class PlanPathResolutionError(ValueError):
+    """Raised when a plan id matches multiple on-disk files."""
 
 # Feature planning script (#630) — order matters for session turn index
 FEATURE_PLANNING_QUESTIONS: list[dict[str, Any]] = [
@@ -212,26 +218,80 @@ def _safe_plan_id(plan_id: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]", "_", plan_id or "unknown")
 
 
+def _plan_record_timestamp(plan: dict[str, Any] | None, path: Path) -> float:
+    if plan:
+        for key in ("updated_at", "decided_at", "created_at"):
+            raw = plan.get(key)
+            if not raw:
+                continue
+            try:
+                return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _merge_plan_history(src: Path, dest: Path) -> None:
+    """Append ``src`` history sidecar into ``dest`` without dropping events."""
+    if not src.is_file():
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    src_text = src.read_text(encoding="utf-8")
+    if dest.is_file():
+        dest.write_text(dest.read_text(encoding="utf-8") + src_text, encoding="utf-8")
+    else:
+        dest.write_text(src_text, encoding="utf-8")
+    try:
+        src.unlink()
+    except OSError:
+        pass
+
+
+def _prefix_plan_path_matches(root: Path, safe: str) -> list[Path]:
+    """Prefix fallback: ``safe`` plus an explicit ``-._`` segment boundary."""
+    if not root.is_dir():
+        return []
+    matches: list[Path] = []
+    exact = root / f"{safe}.json"
+    for path in sorted(root.glob("*.json")):
+        if path == exact:
+            continue
+        stem = path.stem
+        if not stem.startswith(safe):
+            continue
+        if len(stem) > len(safe) and stem[len(safe)] not in "-._":
+            continue
+        matches.append(path)
+    return matches
+
+
 def _reconcile_pending_decided_duplicate(pending_path: Path, decided_path: Path) -> None:
-    """If crash left copies in both dirs, decided wins (#1392)."""
-    if pending_path.is_file() and decided_path.is_file():
+    """Reconcile same-basename crash duplicates; newer pending can beat stale decided."""
+    if pending_path.name != decided_path.name:
+        return
+    if not (pending_path.is_file() and decided_path.is_file()):
+        return
+    pending_data = _load_plan_file(pending_path)
+    decided_data = _load_plan_file(decided_path)
+    pending_ts = _plan_record_timestamp(pending_data, pending_path)
+    decided_ts = _plan_record_timestamp(decided_data, decided_path)
+    hist_p = _plan_history_path(pending_path)
+    hist_d = _plan_history_path(decided_path)
+    if pending_ts > decided_ts:
         try:
-            pending_path.unlink()
+            decided_path.unlink()
         except OSError:
             pass
-        hist_p = _plan_history_path(pending_path)
-        hist_d = _plan_history_path(decided_path)
-        if hist_p.is_file() and not hist_d.is_file():
-            try:
-                hist_d.parent.mkdir(parents=True, exist_ok=True)
-                hist_d.write_text(hist_p.read_text(encoding="utf-8"), encoding="utf-8")
-            except OSError:
-                pass
-        if hist_p.is_file():
-            try:
-                hist_p.unlink()
-            except OSError:
-                pass
+        _merge_plan_history(hist_d, hist_p)
+        return
+    try:
+        pending_path.unlink()
+    except OSError:
+        pass
+    _merge_plan_history(hist_p, hist_d)
 
 
 def apply_pending_plan_transition(plan: dict[str, Any], event: str) -> dict[str, Any]:
@@ -269,11 +329,8 @@ def _decision_to_event(decision: str) -> str | None:
 def _load_plan_file(path: Path) -> dict[str, Any] | None:
     try:
         data = load_strict(path)
-    except Exception:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
+    except (CorruptStateError, OSError):
+        return None
     if not isinstance(data, dict):
         return None
     normalized = _normalize_plan_record(data)
@@ -293,6 +350,11 @@ def _persist_plan_file(path: Path, plan: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def persist_plan_record(path: Path, plan: dict[str, Any]) -> dict[str, Any]:
+    """Public wrapper for atomic pending/decided plan persistence."""
+    return _persist_plan_file(path, plan)
+
+
 def _archive_plan_to_decided(
     plan: dict[str, Any],
     *,
@@ -305,14 +367,7 @@ def _archive_plan_to_decided(
     dest = decided_root / pending_path.name
     _reconcile_pending_decided_duplicate(pending_path, dest)
     out = _persist_plan_file(dest, plan)
-    hist = _plan_history_path(pending_path)
-    if hist.is_file():
-        try:
-            dest_hist = _plan_history_path(dest)
-            dest_hist.write_text(hist.read_text(encoding="utf-8"), encoding="utf-8")
-            hist.unlink()
-        except OSError:
-            pass
+    _merge_plan_history(_plan_history_path(pending_path), _plan_history_path(dest))
     if pending_path.is_file():
         try:
             pending_path.unlink()
@@ -420,26 +475,29 @@ def save_pending_plan(
     return _persist_plan_file(path, out)
 
 
+def _resolve_plan_path_in_root(root: Path, safe: str, *, plan_id: str) -> Path | None:
+    exact = root / f"{safe}.json"
+    if exact.is_file():
+        return exact
+    matches = _prefix_plan_path_matches(root, safe)
+    if len(matches) > 1:
+        names = ", ".join(p.name for p in matches)
+        raise PlanPathResolutionError(
+            f"ambiguous plan id prefix {plan_id!r} under {root}: {names}"
+        )
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
 def _resolve_plan_paths(
     plan_id: str,
     base_dir: Path | None,
 ) -> tuple[Path | None, Path | None]:
     pending_root, decided_root = _plan_storage_roots(base_dir)
     safe = _safe_plan_id(plan_id)
-    pending_path: Path | None = pending_root / f"{safe}.json"
-    if not pending_path.is_file():
-        pending_path = None
-        if pending_root.is_dir():
-            matches = sorted(pending_root.glob(f"{safe}*.json"))
-            if matches:
-                pending_path = matches[0]
-    decided_path: Path | None = decided_root / f"{safe}.json"
-    if not decided_path.is_file():
-        decided_path = None
-        if decided_root.is_dir():
-            matches = sorted(decided_root.glob(f"{safe}*.json"))
-            if matches:
-                decided_path = matches[0]
+    pending_path = _resolve_plan_path_in_root(pending_root, safe, plan_id=plan_id)
+    decided_path = _resolve_plan_path_in_root(decided_root, safe, plan_id=plan_id)
     return pending_path, decided_path
 
 
@@ -447,12 +505,20 @@ def get_pending_plan(plan_id: str, *, base_dir: Path | None = None) -> dict[str,
     """Load one pending (or decided) plan by id."""
     if not plan_id:
         return None
-    pending_path, decided_path = _resolve_plan_paths(plan_id, base_dir)
+    try:
+        pending_path, decided_path = _resolve_plan_paths(plan_id, base_dir)
+    except PlanPathResolutionError:
+        raise
     if pending_path is None and decided_path is None:
         return None
-    if pending_path is not None and decided_path is not None:
+    if (
+        pending_path is not None
+        and decided_path is not None
+        and pending_path.name == decided_path.name
+    ):
         _reconcile_pending_decided_duplicate(pending_path, decided_path)
         pending_path = pending_path if pending_path.is_file() else None
+        decided_path = decided_path if decided_path.is_file() else None
     load_path = decided_path if decided_path is not None and decided_path.is_file() else pending_path
     if load_path is None:
         return None
@@ -613,7 +679,10 @@ def resubmit_pending_plan(
     Bumps version, sets status=pending_approval, restores ask_user_question,
     appends history event. Does not create GitHub issues.
     """
-    plan = get_pending_plan(plan_id, base_dir=base_dir)
+    try:
+        plan = get_pending_plan(plan_id, base_dir=base_dir)
+    except PlanPathResolutionError as exc:
+        return {"ok": False, "error": str(exc)}
     if not plan:
         return {"ok": False, "error": f"pending plan not found: {plan_id}"}
     status = normalize_plan_status(plan.get("status"))
@@ -693,7 +762,10 @@ def record_pending_plan_materialization(
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Record that the host created stub issues for an approved plan (#1392)."""
-    plan = get_pending_plan(plan_id, base_dir=base_dir)
+    try:
+        plan = get_pending_plan(plan_id, base_dir=base_dir)
+    except PlanPathResolutionError as exc:
+        return {"ok": False, "error": str(exc)}
     if not plan:
         return {"ok": False, "error": f"plan not found: {plan_id}"}
     status = normalize_plan_status(plan.get("status"))
@@ -761,6 +833,33 @@ def decide_pending_plan(
     revise keeps the plan in pending as ``revise_requested`` (actionable in feed)
     until ``resubmit_pending_plan`` re-opens approval (#630 harden / #632 parity).
     """
+    pending_root, _decided_root = _plan_storage_roots(base_dir)
+    safe = _safe_plan_id(plan_id)
+    lock_target = pending_root / f"{safe}.json"
+    pending_root.mkdir(parents=True, exist_ok=True)
+    try:
+        with file_lock(lock_target):
+            return _decide_pending_plan_locked(
+                plan_id,
+                decision,
+                note=note,
+                decided_by=decided_by,
+                base_dir=base_dir,
+                archive=archive,
+            )
+    except PlanPathResolutionError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _decide_pending_plan_locked(
+    plan_id: str,
+    decision: str,
+    *,
+    note: str = "",
+    decided_by: str = "human",
+    base_dir: Path | None = None,
+    archive: bool = True,
+) -> dict[str, Any]:
     plan = get_pending_plan(plan_id, base_dir=base_dir)
     if not plan:
         return {"ok": False, "error": f"pending plan not found: {plan_id}"}

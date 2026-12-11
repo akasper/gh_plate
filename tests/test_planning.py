@@ -331,6 +331,7 @@ class TestPlanningStateMachine1392(unittest.TestCase):
                         "kind": "feature",
                         "title": "stale pending",
                         "status": "pending_approval",
+                        "updated_at": "2020-01-01T00:00:00+00:00",
                     }
                 ),
                 encoding="utf-8",
@@ -342,6 +343,7 @@ class TestPlanningStateMachine1392(unittest.TestCase):
                         "kind": "feature",
                         "title": "approved copy",
                         "status": "approved",
+                        "updated_at": "2021-01-01T00:00:00+00:00",
                     }
                 ),
                 encoding="utf-8",
@@ -354,6 +356,170 @@ class TestPlanningStateMachine1392(unittest.TestCase):
             loaded = get_pending_plan(pid, base_dir=pdir)
             assert loaded is not None
             self.assertEqual(loaded["status"], "approved")
+
+    def test_plan_1_does_not_match_plan_10(self):
+        from plate_core.planning import decide_pending_plan, get_pending_plan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "pending"
+            ddir = root / "decided"
+            pdir.mkdir(parents=True)
+            ddir.mkdir(parents=True)
+            pdir.joinpath("plan-1.json").write_text(
+                json.dumps(
+                    {
+                        "id": "plan-1",
+                        "kind": "feature",
+                        "title": "one",
+                        "status": "pending_approval",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ddir.joinpath("plan-10.json").write_text(
+                json.dumps(
+                    {
+                        "id": "plan-10",
+                        "kind": "feature",
+                        "title": "ten",
+                        "status": "approved",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = get_pending_plan("plan-1", base_dir=pdir)
+            assert loaded is not None
+            self.assertEqual(loaded["id"], "plan-1")
+            self.assertEqual(loaded["status"], "pending_approval")
+            dec = decide_pending_plan("plan-1", "approve", base_dir=pdir, archive=True)
+            self.assertTrue(dec["ok"])
+            self.assertTrue((ddir / "plan-1.json").is_file())
+            still_ten = get_pending_plan("plan-10", base_dir=pdir)
+            assert still_ten is not None
+            self.assertEqual(still_ten["id"], "plan-10")
+
+    def test_ambiguous_prefix_is_error(self):
+        from plate_core.planning import (
+            PlanPathResolutionError,
+            decide_pending_plan,
+            get_pending_plan,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / "pending"
+            pdir.mkdir(parents=True)
+            for name in ("plan-foo-a.json", "plan-foo-b.json"):
+                pdir.joinpath(name).write_text(
+                    json.dumps(
+                        {
+                            "id": name.replace(".json", ""),
+                            "kind": "feature",
+                            "title": name,
+                            "status": "pending_approval",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            with self.assertRaises(PlanPathResolutionError):
+                get_pending_plan("plan-foo", base_dir=pdir)
+            out = decide_pending_plan("plan-foo", "approve", base_dir=pdir)
+            self.assertFalse(out.get("ok"))
+            self.assertIn("ambiguous", out.get("error", ""))
+
+    def test_newer_pending_beats_stale_decided(self):
+        from plate_core.planning import get_pending_plan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "pending"
+            ddir = root / "decided"
+            pdir.mkdir(parents=True)
+            ddir.mkdir(parents=True)
+            pid = "resubmit-plan"
+            pdir.joinpath(f"{pid}.json").write_text(
+                json.dumps(
+                    {
+                        "id": pid,
+                        "kind": "feature",
+                        "title": "fresh pending",
+                        "status": "pending_approval",
+                        "updated_at": "2022-01-01T00:00:00+00:00",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ddir.joinpath(f"{pid}.json").write_text(
+                json.dumps(
+                    {
+                        "id": pid,
+                        "kind": "feature",
+                        "title": "old approved",
+                        "status": "approved",
+                        "updated_at": "2021-01-01T00:00:00+00:00",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = get_pending_plan(pid, base_dir=pdir)
+            assert loaded is not None
+            self.assertEqual(loaded["status"], "pending_approval")
+            self.assertTrue((pdir / f"{pid}.json").is_file())
+            self.assertFalse((ddir / f"{pid}.json").is_file())
+
+    def test_concurrent_approve_only_one_wins(self):
+        import threading
+
+        from plate_core.planning import (
+            apply_planning_answer,
+            build_plan_from_session,
+            decide_pending_plan,
+            start_planning_session,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdir = root / "sessions"
+            pdir = root / "pending"
+            start = start_planning_session(
+                "feature", base_dir=sdir, persist=True, use_live_budget=False
+            )
+            session = start["session"]
+            for text in [
+                "problem",
+                "behavior",
+                "ac1",
+                "tests",
+                "docs",
+                "none",
+                "risk:low",
+                "none",
+                "none",
+            ]:
+                out = apply_planning_answer(session, text, base_dir=sdir, persist=True)
+                session = out["session"]
+            built = build_plan_from_session(
+                session, planning_root=root, persist_pending=True, use_live_budget=False
+            )
+            pid = built["plan"]["id"]
+            barrier = threading.Barrier(2)
+            results: list[dict] = []
+
+            def worker() -> None:
+                barrier.wait()
+                results.append(
+                    decide_pending_plan(
+                        pid, "approve", decided_by="test", base_dir=pdir, archive=True
+                    )
+                )
+
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(len(results), 2)
+            self.assertEqual(sum(1 for r in results if r.get("ok")), 1)
 
     def test_approved_vs_materialized(self):
         from plate_core.planning import (
